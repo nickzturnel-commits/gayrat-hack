@@ -71,6 +71,54 @@ def _public(value: Any) -> Any:
     return value
 
 
+def _subscription_status(user: dict[str, Any]) -> dict[str, Any]:
+    """Expose effective access status separately from the panel's stored toggle."""
+    result = dict(user)
+    lifecycle_status = result.get("status")
+    configured_enabled = result.get("enabled") is True
+    expires_at = result.get("expires_at")
+    expired = False
+    expiry_valid = True
+    if expires_at is not None:
+        try:
+            parsed_expiry = (expires_at if isinstance(expires_at, datetime)
+                             else datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")))
+            if parsed_expiry.tzinfo is None:
+                parsed_expiry = parsed_expiry.replace(tzinfo=timezone.utc)
+            expired = parsed_expiry <= datetime.now(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            expiry_valid = False
+
+    if lifecycle_status == "pending_delete":
+        status = "pending_delete"
+    elif lifecycle_status != "active":
+        status = str(lifecycle_status or "inactive")
+    elif not configured_enabled:
+        status = "disabled"
+    elif not expiry_valid:
+        status = "unknown"
+    elif expired:
+        status = "expired"
+    else:
+        status = "active"
+
+    is_active = status == "active"
+    result["lifecycle_status"] = lifecycle_status
+    result["configured_enabled"] = configured_enabled
+    result["enabled"] = is_active
+    result["is_active"] = is_active
+    result["status"] = status
+    return _public(result)
+
+
+def _public_subscription_result(value: Any) -> Any:
+    """Sanitize an API result and normalize a subscription nested under `user`."""
+    result = _public(value)
+    if isinstance(result, dict) and isinstance(result.get("user"), dict):
+        result["user"] = _subscription_status(result["user"])
+    return result
+
+
 def install(app: FastAPI, panel) -> bool:
     """Mount the MCP endpoint when a valid 64-hex secret is configured."""
     secret = os.getenv("MCP_HASH", "").strip() or os.getenv("mcp_hash", "").strip()
@@ -196,17 +244,17 @@ def install(app: FastAPI, panel) -> bool:
 
     @mcp.tool()
     async def list_subscriptions() -> dict[str, Any]:
-        """Перечисляет все подписки основной панели без секретных ссылок и ID Drive."""
+        """Перечисляет подписки без секретных ссылок и ID Drive. status/is_active учитывают выключатель, срок и удаление; configured_enabled показывает сохранённый переключатель панели."""
         result = await admin_api("GET", "/api/admin/users")
-        return {"subscriptions": _public(result.get("users", []))}
+        return {"subscriptions": [_subscription_status(user) for user in result.get("users", [])]}
 
     @mcp.tool()
     async def get_subscription(user_id: int) -> dict[str, Any]:
-        """Показывает одну подписку по ID без bearer-ссылок и секретных идентификаторов."""
+        """Показывает одну подписку без bearer-ссылок. status/is_active отражают доступ сейчас; configured_enabled — сохранённый переключатель панели."""
         user = await raw_subscription(user_id)
         if user is None:
             raise ToolError("Подписка с таким ID не найдена в основной среде. Сначала проверь ID через list_subscriptions.")
-        return _public(user)
+        return _subscription_status(user)
 
     @mcp.tool()
     async def find_subscription_by_public_id(public_id: str) -> dict[str, Any]:
@@ -216,7 +264,7 @@ def install(app: FastAPI, panel) -> bool:
         user = result.get("user")
         if not user:
             raise ToolError("Активная подписка с таким ID не найдена в основной среде")
-        return _public(user)
+        return _subscription_status(user)
 
     @mcp.tool()
     async def create_subscription(subscription: dict[str, Any], confirm: bool) -> dict[str, Any]:
@@ -229,7 +277,7 @@ def install(app: FastAPI, panel) -> bool:
         # from turning this MCP action into an install-counter creation.
         subscription["device_limit"] = None
         result = await admin_api("POST", "/api/admin/users", subscription)
-        return _public(result)
+        return _public_subscription_result(result)
 
     @mcp.tool()
     async def update_subscription(user_id: int, changes: dict[str, Any], confirm: bool) -> dict[str, Any]:
@@ -260,7 +308,7 @@ def install(app: FastAPI, panel) -> bool:
             else:
                 raise ToolError("При включении Render-активации укажи activation_limit от 1 до 20")
         result = await admin_api("PUT", f"/api/admin/users/{user_id}", body)
-        return _public(result)
+        return _public_subscription_result(result)
 
     @mcp.tool()
     async def bulk_update_subscriptions(user_ids: list[int], changes: dict[str, Any], confirm: bool) -> dict[str, Any]:
@@ -376,7 +424,12 @@ def install(app: FastAPI, panel) -> bool:
     async def list_activations() -> dict[str, Any]:
         """Shows activation limits, registered browser slots and sync readiness; hides activation bearer URLs."""
         result = await admin_api("GET", "/api/admin/activations")
-        return _public(result)
+        safe_result = _public(result)
+        if isinstance(safe_result, dict):
+            safe_result["activations"] = [
+                _subscription_status(user) for user in result.get("activations", [])
+            ]
+        return safe_result
 
     @mcp.tool()
     async def set_activation_limit(user_id: int, limit: int, confirm: bool) -> dict[str, Any]:
