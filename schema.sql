@@ -90,6 +90,14 @@ CREATE TABLE IF NOT EXISTS user_servers (
     PRIMARY KEY (user_id, server_id)
 );
 
+CREATE TABLE IF NOT EXISTS subscription_stubs (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 120),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS subscription_stubs_user_idx ON subscription_stubs(user_id, id);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value JSONB NOT NULL

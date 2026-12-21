@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import re
@@ -104,6 +105,7 @@ def _subscription_status(user: dict[str, Any]) -> dict[str, Any]:
 
     is_active = status == "active"
     result["lifecycle_status"] = lifecycle_status
+    result["user_id"] = result.get("id")
     result["configured_enabled"] = configured_enabled
     result["enabled"] = is_active
     result["is_active"] = is_active
@@ -202,9 +204,130 @@ def install(app: FastAPI, panel) -> bool:
         if confirm is not True:
             raise ToolError("Подтвердите действие параметром confirm=true")
 
-    async def raw_subscriptions() -> list[dict]:
-        result = await admin_api("GET", "/api/admin/users")
-        return list(result.get("users", []))
+    def safe_tool():
+        """Keep tool failures actionable instead of returning an empty MCP error."""
+        def decorate(fn):
+            @functools.wraps(fn)
+            async def wrapped(*args, **kwargs):
+                try:
+                    return await fn(*args, **kwargs)
+                except ToolError:
+                    raise
+                except Exception as exc:
+                    message = str(exc).strip()
+                    safe_message = panel._safe_sync_error(message) if message else ""
+                    log.error("MCP tool failed (tool=%s, error=%s)", fn.__name__, type(exc).__name__)
+                    detail = f": {safe_message}" if safe_message else ""
+                    raise ToolError(
+                        f"Инструмент {fn.__name__} завершился с ошибкой ({type(exc).__name__}){detail}"
+                    ) from None
+            return mcp.tool()(wrapped)
+        return decorate
+
+    def sync_path(path: str, sync_drive: bool) -> str:
+        if not isinstance(sync_drive, bool):
+            raise ToolError("sync_drive должен быть true или false")
+        return path + ("&" if "?" in path else "?") + f"sync_drive={'true' if sync_drive else 'false'}"
+
+    def page_args(limit: int, offset: int) -> tuple[int, int]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+            raise ToolError("limit должен быть целым числом от 1 до 500")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ToolError("offset должен быть неотрицательным целым числом")
+        return limit, offset
+
+    def server_edits(value: list[dict[str, Any]], *, global_edit: bool) -> list[dict[str, Any]]:
+        if not isinstance(value, list) or not value or len(value) > 500:
+            raise ToolError("Передай от 1 до 500 серверов")
+        allowed = {"server_id", "custom_name", "hidden"}
+        required = {"server_id"}
+        if global_edit:
+            allowed.add("sort_order")
+            required.update({"hidden", "sort_order"})
+        normalized = []
+        seen = set()
+        for index, item in enumerate(value, start=1):
+            if not isinstance(item, dict):
+                raise ToolError(f"Элемент servers[{index}] должен быть объектом")
+            unknown = set(item) - allowed
+            missing = required - set(item)
+            if unknown:
+                raise ToolError(f"servers[{index}]: неизвестные поля {', '.join(sorted(unknown))}; используй server_id, custom_name, hidden, sort_order")
+            if missing:
+                raise ToolError(f"servers[{index}]: не хватает полей {', '.join(sorted(missing))}")
+            if not isinstance(item["server_id"], str) or not item["server_id"].strip():
+                raise ToolError(f"servers[{index}].server_id должен быть непустой строкой")
+            if len(item["server_id"]) > 200:
+                raise ToolError(f"servers[{index}].server_id не должен превышать 200 символов")
+            if item["server_id"] in seen:
+                raise ToolError("В пакете есть повторяющиеся server_id")
+            seen.add(item["server_id"])
+            if "hidden" in item and item["hidden"] is not None and not isinstance(item["hidden"], bool):
+                raise ToolError(f"servers[{index}].hidden должен быть true или false")
+            if "custom_name" in item and item["custom_name"] is not None and not isinstance(item["custom_name"], str):
+                raise ToolError(f"servers[{index}].custom_name должен быть строкой или null")
+            if isinstance(item.get("custom_name"), str) and len(item["custom_name"]) > 200:
+                raise ToolError(f"servers[{index}].custom_name не должен превышать 200 символов")
+            if global_edit and (isinstance(item["sort_order"], bool) or not isinstance(item["sort_order"], int)):
+                raise ToolError(f"servers[{index}].sort_order должен быть целым числом")
+            if global_edit and not -100_000 <= item["sort_order"] <= 100_000:
+                raise ToolError(f"servers[{index}].sort_order должен быть от -100000 до 100000")
+            normalized.append(dict(item))
+        return normalized
+
+    async def direct_drive_sync(user_ids: list[int] | None, requested: bool) -> dict[str, Any]:
+        if not isinstance(requested, bool):
+            raise ToolError("sync_drive должен быть true или false")
+        if not requested:
+            return {"ok": True, "skipped": True, "message": "Синхронизация Drive не запрошена; вызови sync_drive_now после пакетных изменений."}
+        return await panel.state.request_drive_sync(user_ids)
+
+    async def server_page(
+        *, fields: list[str] | None = None, limit: int = 50, offset: int = 0,
+        search: str | None = None, source: str = "all",
+    ) -> dict[str, Any]:
+        limit, offset = page_args(limit, offset)
+        if not isinstance(source, str) or source not in {"all", "primary", "sas"}:
+            raise ToolError("source должен быть all, primary или sas")
+        allowed = {"server_id", "name", "original_name", "custom_name", "hidden", "global_hidden",
+                   "source", "sort_order", "provider_order", "present_upstream"}
+        if fields is not None and (not isinstance(fields, list) or len(fields) > len(allowed)
+                                   or any(not isinstance(field, str) for field in fields)):
+            raise ToolError("fields должен быть списком имён полей сервера")
+        if search is not None and (not isinstance(search, str) or len(search) > 200):
+            raise ToolError("search должен быть строкой не длиннее 200 символов")
+        requested = fields or ["server_id", "name", "source", "hidden", "sort_order"]
+        if any(field not in allowed for field in requested):
+            raise ToolError(f"Неизвестные поля сервера. Разрешены: {', '.join(sorted(allowed))}")
+        selected = list(dict.fromkeys(["server_id", *requested]))
+        clauses = ["present_upstream=TRUE"]
+        params: list[Any] = []
+        if source != "all":
+            params.append(source)
+            clauses.append(f"source=${len(params)}")
+        if search and search.strip():
+            params.append(search.strip().lower())
+            clauses.append(f"(strpos(lower(original_name),${len(params)})>0 OR strpos(lower(COALESCE(custom_name,'')),${len(params)})>0 OR strpos(lower(id),${len(params)})>0)")
+        where_sql = " AND ".join(clauses)
+        order_sql = "CASE WHEN source='sas' THEN 1 ELSE 0 END,sort_order,id"
+        async with main_database() as pool:
+            async with pool.acquire() as conn:
+                count = await conn.fetchval(f"SELECT count(*) FROM servers WHERE {where_sql}", *params)
+                page_params = [*params, limit, offset]
+                rows = await conn.fetch(
+                    f"SELECT id,original_name,custom_name,hidden,source,sort_order,provider_order,present_upstream "
+                    f"FROM servers WHERE {where_sql} ORDER BY {order_sql} "
+                    f"LIMIT ${len(params)+1} OFFSET ${len(params)+2}", *page_params,
+                )
+        output = []
+        for row in rows:
+            values = dict(row)
+            values["server_id"] = values.pop("id")
+            values["name"] = values.get("custom_name") or values["original_name"]
+            values["global_hidden"] = values["hidden"]
+            output.append({key: values.get(key) for key in selected})
+        return {"servers": output, "total": int(count or 0), "limit": limit, "offset": offset,
+                "has_more": offset + len(output) < int(count or 0)}
 
     async def raw_subscription(user_id: int) -> dict | None:
         """Load one primary subscription without serializing the whole subscriber list."""
@@ -228,12 +351,66 @@ def install(app: FastAPI, panel) -> bool:
                                   if user.get("activation_enabled") and nonce else None)
         return user
 
-    @mcp.tool()
+    async def subscription_page(
+        *, limit: int = 100, offset: int = 0, search: str | None = None,
+        status: str = "all", fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        limit, offset = page_args(limit, offset)
+        statuses = {"all", "active", "disabled", "expired", "pending_delete", "inactive"}
+        if not isinstance(status, str) or status not in statuses:
+            raise ToolError(f"status должен быть одним из: {', '.join(sorted(statuses))}")
+        allowed = {"user_id", "id", "name", "note", "enabled", "configured_enabled", "is_active",
+                   "status", "lifecycle_status", "expires_at", "public_id", "include_sas",
+                   "title_override", "traffic_limit_bytes", "hide_traffic_usage", "slug",
+                   "drive_sync_status", "activation_enabled", "activation_limit",
+                   "activation_devices_count", "activation_links_count"}
+        selected = fields or ["user_id", "name", "status", "enabled", "expires_at", "public_id"]
+        if fields is not None and (not isinstance(fields, list) or len(fields) > len(allowed)
+                                   or any(not isinstance(field, str) for field in fields)):
+            raise ToolError("fields должен быть списком имён полей подписки")
+        if search is not None and (not isinstance(search, str) or len(search) > 200):
+            raise ToolError("search должен быть строкой не длиннее 200 символов")
+        if any(field not in allowed for field in selected):
+            raise ToolError(f"Неизвестные поля подписки. Разрешены: {', '.join(sorted(allowed))}")
+        clauses = ["TRUE"]
+        params: list[Any] = []
+        if search and search.strip():
+            params.append(search.strip().lower())
+            clauses.append(f"(strpos(lower(u.name),${len(params)})>0 OR strpos(lower(COALESCE(u.note,'')),${len(params)})>0 OR strpos(lower(COALESCE(u.public_id,'')),${len(params)})>0 OR strpos(CAST(u.id AS TEXT),${len(params)})>0)")
+        now_sql = "now()"
+        if status == "active":
+            clauses.append(f"u.status='active' AND u.enabled AND (u.expires_at IS NULL OR u.expires_at>{now_sql})")
+        elif status == "disabled":
+            clauses.append("u.status='active' AND NOT u.enabled")
+        elif status == "expired":
+            clauses.append(f"u.status='active' AND u.enabled AND u.expires_at<={now_sql}")
+        elif status == "pending_delete":
+            clauses.append("u.status='pending_delete'")
+        elif status == "inactive":
+            clauses.append("u.status NOT IN ('active','pending_delete')")
+        where_sql = " AND ".join(clauses)
+        async with main_database() as pool:
+            async with pool.acquire() as conn:
+                total = int(await conn.fetchval(f"SELECT count(*) FROM users u WHERE {where_sql}", *params) or 0)
+                rows = await conn.fetch(f"""SELECT u.*,
+                    (a.user_id IS NOT NULL) AS activation_enabled,
+                    a.device_limit AS activation_limit,
+                    (SELECT count(*) FROM activation_devices d WHERE d.user_id=a.user_id) AS activation_devices_count,
+                    (SELECT count(*) FROM activation_devices d WHERE d.user_id=a.user_id AND d.encrypted_link IS NOT NULL) AS activation_links_count
+                    FROM users u LEFT JOIN subscription_activation a ON a.user_id=u.id
+                    WHERE {where_sql} ORDER BY u.id LIMIT ${len(params)+1} OFFSET ${len(params)+2}""",
+                    *params, limit, offset)
+        items = [_subscription_status(panel._serialize(row)) for row in rows]
+        shaped = [{key: item.get(key) for key in selected} for item in items]
+        return {"subscriptions": shaped, "total": total, "limit": limit, "offset": offset,
+                "has_more": offset + len(shaped) < total}
+
+    @safe_tool()
     async def get_dashboard() -> dict[str, Any]:
         """Быстро показывает кэшированную сводку /admin; источники обновляются отдельно."""
         return _public(await admin_api("GET", "/api/admin/dashboard?cached=1"))
 
-    @mcp.tool()
+    @safe_tool()
     async def get_operational_status() -> dict[str, Any]:
         """Возвращает статус БД, провайдеров, Happ и синхронизации из настроек панели."""
         dashboard, settings = await asyncio.gather(
@@ -242,13 +419,21 @@ def install(app: FastAPI, panel) -> bool:
         )
         return _public({"dashboard": dashboard, "settings_status": settings})
 
-    @mcp.tool()
+    @safe_tool()
     async def list_subscriptions() -> dict[str, Any]:
         """Перечисляет подписки без секретных ссылок и ID Drive. status/is_active учитывают выключатель, срок и удаление; configured_enabled показывает сохранённый переключатель панели."""
-        result = await admin_api("GET", "/api/admin/users")
-        return {"subscriptions": [_subscription_status(user) for user in result.get("users", [])]}
+        result = await subscription_page(limit=500, offset=0)
+        return result
 
-    @mcp.tool()
+    @safe_tool()
+    async def query_subscriptions(
+        search: str | None = None, status: str = "all", fields: list[str] | None = None,
+        limit: int = 100, offset: int = 0,
+    ) -> dict[str, Any]:
+        """Ищет подписки и возвращает только выбранные поля. Статус active/disabled/expired учитывает фактический доступ."""
+        return await subscription_page(limit=limit, offset=offset, search=search, status=status, fields=fields)
+
+    @safe_tool()
     async def get_subscription(user_id: int) -> dict[str, Any]:
         """Показывает одну подписку без bearer-ссылок. status/is_active отражают доступ сейчас; configured_enabled — сохранённый переключатель панели."""
         user = await raw_subscription(user_id)
@@ -256,18 +441,19 @@ def install(app: FastAPI, panel) -> bool:
             raise ToolError("Подписка с таким ID не найдена в основной среде. Сначала проверь ID через list_subscriptions.")
         return _subscription_status(user)
 
-    @mcp.tool()
+    @safe_tool()
     async def find_subscription_by_public_id(public_id: str) -> dict[str, Any]:
         """Точно находит подписку по шестисимвольному ID из описания профиля. Возвращённый user_id подходит для всех инструментов управления."""
         code = _validate_public_id(public_id)
         result = await admin_api("GET", f"/api/admin/users/by-public-id/{code}")
         user = result.get("user")
         if not user:
-            raise ToolError("Активная подписка с таким ID не найдена в основной среде")
+            raise ToolError("Подписка с таким ID не найдена в основной среде. Возможно, она удалена.")
         return _subscription_status(user)
 
-    @mcp.tool()
-    async def create_subscription(subscription: dict[str, Any], confirm: bool) -> dict[str, Any]:
+    @safe_tool()
+    async def create_subscription(subscription: dict[str, Any], confirm: bool,
+                                  sync_drive: bool = False) -> dict[str, Any]:
         """Создаёт подписку без Happ-лимита устройств через штатную панель. Требует confirm=true."""
         await require_confirm(confirm)
         if not isinstance(subscription, dict) or subscription.get("device_limit") not in (None, ""):
@@ -276,13 +462,16 @@ def install(app: FastAPI, panel) -> bool:
         # An explicit null prevents the panel's optional default Happ limit
         # from turning this MCP action into an install-counter creation.
         subscription["device_limit"] = None
-        result = await admin_api("POST", "/api/admin/users", subscription)
+        result = await admin_api("POST", sync_path("/api/admin/users", sync_drive), subscription)
         return _public_subscription_result(result)
 
-    @mcp.tool()
-    async def update_subscription(user_id: int, changes: dict[str, Any], confirm: bool) -> dict[str, Any]:
+    @safe_tool()
+    async def update_subscription(user_id: int, changes: dict[str, Any], confirm: bool,
+                                  sync_drive: bool = False) -> dict[str, Any]:
         """Изменяет подписку через штатную логику /admin. Пришли только меняемые поля и confirm=true."""
         await require_confirm(confirm)
+        if not isinstance(changes, dict):
+            raise ToolError("changes должен быть объектом с полями подписки")
         allowed = {
             "name", "note", "enabled", "expires_at", "title_override",
             "traffic_limit_bytes", "hide_traffic_usage", "include_sas",
@@ -307,12 +496,13 @@ def install(app: FastAPI, panel) -> bool:
                 body["activation_limit"] = current["activation_limit"]
             else:
                 raise ToolError("При включении Render-активации укажи activation_limit от 1 до 20")
-        result = await admin_api("PUT", f"/api/admin/users/{user_id}", body)
+        result = await admin_api("PUT", sync_path(f"/api/admin/users/{user_id}", sync_drive), body)
         return _public_subscription_result(result)
 
-    @mcp.tool()
-    async def bulk_update_subscriptions(user_ids: list[int], changes: dict[str, Any], confirm: bool) -> dict[str, Any]:
-        """Пакетно меняет поля подписок и делает один targeted Drive sync. Нужен confirm=true; ID legacy-подписки не включай."""
+    @safe_tool()
+    async def bulk_update_subscriptions(user_ids: list[int], changes: dict[str, Any], confirm: bool,
+                                        sync_drive: bool = False) -> dict[str, Any]:
+        """Пакетно меняет подписки. sync_drive=true ставит один targeted Drive sync после всех изменений; legacy защищён."""
         await require_confirm(confirm)
         ids = _validate_ids(user_ids)
         normalized = _validate_bulk_changes(changes, panel)
@@ -329,7 +519,6 @@ def install(app: FastAPI, panel) -> bool:
                     changed_ids: list[int] = []
                     skipped = []
                     update_batches: dict[tuple[str, ...], list[tuple[Any, ...]]] = {}
-                    now_utc = datetime.now(timezone.utc)
                     for row in rows:
                         user_id = int(row["id"])
                         if row["status"] != "active":
@@ -344,12 +533,6 @@ def install(app: FastAPI, panel) -> bool:
                                       "title_override", "traffic_limit_bytes", "expires_at"):
                             if field in normalized:
                                 values[field] = normalized[field]
-                        effective_expiry = normalized.get("expires_at", row["expires_at"])
-                        was_expired = row["expires_at"] is not None and row["expires_at"] <= now_utc
-                        will_expire = effective_expiry is not None and effective_expiry <= now_utc
-                        will_disable = normalized.get("enabled", row["enabled"]) is False
-                        if was_expired or will_expire or will_disable:
-                            values["public_id"] = None
                         if not values:
                             continue
                         columns = tuple(values)
@@ -362,19 +545,21 @@ def install(app: FastAPI, panel) -> bool:
                         await conn.executemany(
                             f"UPDATE users SET {', '.join(setters)} WHERE id=$1", batch,
                         )
-        delivery = await panel.state.request_drive_sync(changed_ids) if changed_ids else None
+        delivery = await direct_drive_sync(changed_ids, sync_drive) if changed_ids else None
         return {"updated": changed_ids, "skipped_inactive": skipped,
                 "drive_sync": delivery}
 
-    @mcp.tool()
-    async def deactivate_subscription(user_id: int, confirm: bool) -> dict[str, Any]:
-        """Marks a subscription for Drive revocation and removes it after Apps Script confirms. Requires confirm=true."""
+    @safe_tool()
+    async def deactivate_subscription(user_id: int, confirm: bool,
+                                      sync_drive: bool = False) -> dict[str, Any]:
+        """Ставит подписку в очередь удаления; sync_drive=true обновит Drive сразу. Требует confirm=true."""
         await require_confirm(confirm)
-        return await admin_api("DELETE", f"/api/admin/users/{user_id}")
+        return await admin_api("DELETE", sync_path(f"/api/admin/users/{user_id}", sync_drive))
 
-    @mcp.tool()
-    async def bulk_deactivate_subscriptions(user_ids: list[int], confirm: bool) -> dict[str, Any]:
-        """Stages several subscriptions for revocation and sends one Drive sync. Requires confirm=true; legacy is protected."""
+    @safe_tool()
+    async def bulk_deactivate_subscriptions(user_ids: list[int], confirm: bool,
+                                            sync_drive: bool = False) -> dict[str, Any]:
+        """Ставит выбранные подписки в очередь удаления; sync_drive=true обновит Drive одной пакетной синхронизацией."""
         await require_confirm(confirm)
         ids = _validate_ids(user_ids)
         async with main_database() as pool:
@@ -388,19 +573,19 @@ def install(app: FastAPI, panel) -> bool:
                     if any(row["slug"] == "legacy" or row["drive_file_id"] == panel.LEGACY_DRIVE_FILE_ID for row in rows):
                         raise ToolError("Основная legacy-подписка защищена от массового отключения")
                     await conn.execute(
-                        "UPDATE users SET status='pending_delete',enabled=FALSE,public_id=NULL,updated_at=now() "
+                        "UPDATE users SET status='pending_delete',enabled=FALSE,updated_at=now() "
                         "WHERE id=ANY($1::bigint[])", ids,
                     )
-        delivery = await panel.state.request_drive_sync(ids)
+        delivery = await direct_drive_sync(ids, sync_drive)
         return {"pending_delete": ids, "drive_sync": delivery}
 
-    @mcp.tool()
+    @safe_tool()
     async def get_subscription_preview(user_id: int) -> dict[str, Any]:
         """Builds the exact client profile preview. It contains live server credentials; use only when needed."""
         content = await admin_api("GET", f"/api/admin/users/{user_id}/preview")
         return {"user_id": user_id, "sensitive_profile": True, "content": str(content)[:200_000]}
 
-    @mcp.tool()
+    @safe_tool()
     async def get_subscription_link(user_id: int, kind: Literal["drive", "limited", "activation"]) -> dict[str, Any]:
         """Returns a private bearer link only on explicit request. Kinds: drive, limited, activation."""
         user = await raw_subscription(user_id)
@@ -420,7 +605,7 @@ def install(app: FastAPI, panel) -> bool:
         return {"user_id": user_id, "kind": kind, "link": value, "pending": pending,
                 "sensitive_bearer_link": bool(value)}
 
-    @mcp.tool()
+    @safe_tool()
     async def list_activations() -> dict[str, Any]:
         """Shows activation limits, registered browser slots and sync readiness; hides activation bearer URLs."""
         result = await admin_api("GET", "/api/admin/activations")
@@ -431,7 +616,7 @@ def install(app: FastAPI, panel) -> bool:
             ]
         return safe_result
 
-    @mcp.tool()
+    @safe_tool()
     async def set_activation_limit(user_id: int, limit: int, confirm: bool) -> dict[str, Any]:
         """Sets a Render activation slot limit from 1 to 20; lowering it removes newest slots. Requires confirm=true."""
         await require_confirm(confirm)
@@ -445,12 +630,12 @@ def install(app: FastAPI, panel) -> bool:
             raise ToolError("Render-активация не включена для этой подписки. Сначала включи её в настройках подписки.")
         return await admin_api("PUT", f"/api/admin/users/{user_id}/activation/limit", {"limit": limit})
 
-    @mcp.tool()
+    @safe_tool()
     async def bulk_set_activation_limits(user_ids: list[int], limit: int, confirm: bool) -> dict[str, Any]:
         """Applies a 1–20 Render slot limit to several activation-enabled subscriptions in one database transaction."""
         await require_confirm(confirm)
         ids = _validate_ids(user_ids)
-        if not 1 <= limit <= 20:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
             raise ToolError("Лимит Render-активации должен быть от 1 до 20")
         async with main_database() as pool:
             async with pool.acquire() as conn:
@@ -474,128 +659,276 @@ def install(app: FastAPI, panel) -> bool:
                     )
         return {"updated": ids, "limit": limit}
 
-    @mcp.tool()
-    async def reset_activation(user_id: int, confirm: bool) -> dict[str, Any]:
+    @safe_tool()
+    async def reset_activation(user_id: int, confirm: bool, sync_drive: bool = False) -> dict[str, Any]:
         """Clears registered browser slots while retaining the same activation URL. Requires confirm=true."""
         await require_confirm(confirm)
-        return _public(await admin_api("POST", f"/api/admin/users/{user_id}/activation/reset", {}))
+        return _public(await admin_api("POST", sync_path(f"/api/admin/users/{user_id}/activation/reset", sync_drive), {}))
 
-    @mcp.tool()
-    async def remove_activation_device(user_id: int, device_id: str, confirm: bool) -> dict[str, Any]:
+    @safe_tool()
+    async def remove_activation_device(user_id: int, device_id: str, confirm: bool,
+                                       sync_drive: bool = False) -> dict[str, Any]:
         """Removes one registered browser slot, freeing one place without resetting other devices. Requires confirm=true."""
         await require_confirm(confirm)
         _validate_ids([user_id])
         if not isinstance(device_id, str) or not re.fullmatch(r"[a-f0-9]{64}", device_id):
             raise ToolError("device_id должен быть 64-символьным идентификатором из списка активаций")
         return _public(await admin_api(
-            "DELETE", f"/api/admin/users/{user_id}/activation/devices/{device_id}"
+            "DELETE", sync_path(f"/api/admin/users/{user_id}/activation/devices/{device_id}", sync_drive)
         ))
 
-    @mcp.tool()
+    @safe_tool()
     async def retry_activation_sync(user_id: int, confirm: bool) -> dict[str, Any]:
         """Retries immediate Apps Script delivery for one activated subscription. Requires confirm=true."""
         await require_confirm(confirm)
         return await admin_api("POST", f"/api/admin/users/{user_id}/activation/retry", {})
 
-    @mcp.tool()
-    async def list_servers() -> dict[str, Any]:
-        """Quickly lists the latest cached provider catalog; use refresh_server_sources for a fresh fetch."""
-        return await admin_api("GET", "/api/admin/servers?cached=1")
-
-    @mcp.tool()
-    async def update_server(
-        server_id: str, custom_name: str | None, hidden: bool, sort_order: int, confirm: bool,
+    @safe_tool()
+    async def list_servers(
+        limit: int = 50, offset: int = 0, search: str | None = None, source: str = "all",
     ) -> dict[str, Any]:
-        """Changes one global server name, visibility or order and syncs profiles. Requires confirm=true."""
+        """Быстро читает каталог серверов напрямую из БД страницами; не запускает обновление источников."""
+        return await server_page(limit=limit, offset=offset, search=search, source=source)
+
+    @safe_tool()
+    async def query_servers(
+        fields: list[str], limit: int = 50, offset: int = 0,
+        search: str | None = None, source: str = "all",
+    ) -> dict[str, Any]:
+        """Возвращает только запрошенные поля серверов: server_id, name, original_name, custom_name, hidden, global_hidden, source, sort_order, provider_order, present_upstream."""
+        if not fields:
+            raise ToolError("Укажи хотя бы одно поле")
+        return await server_page(fields=fields, limit=limit, offset=offset, search=search, source=source)
+
+    @safe_tool()
+    async def search_servers(
+        query: str, fields: list[str] | None = None, limit: int = 50,
+        offset: int = 0, source: str = "all",
+    ) -> dict[str, Any]:
+        """Находит сервера по ID, исходному или заданному имени; возвращает указанное количество результатов."""
+        if not isinstance(query, str) or not query.strip():
+            raise ToolError("query не может быть пустым")
+        return await server_page(fields=fields, limit=limit, offset=offset, search=query, source=source)
+
+    @safe_tool()
+    async def update_server(
+        server_id: str, custom_name: str | None, hidden: bool, sort_order: int,
+        confirm: bool, sync_drive: bool = False,
+    ) -> dict[str, Any]:
+        """Изменяет имя, видимость или порядок сервера для всех. Drive обновляется при sync_drive=true."""
         await require_confirm(confirm)
-        return await admin_api("PUT", f"/api/admin/servers/{_path_part(server_id)}", {
+        _validate_server_ids([server_id])
+        if not isinstance(hidden, bool):
+            raise ToolError("hidden должен быть true или false")
+        if isinstance(sort_order, bool) or not isinstance(sort_order, int) or not -100_000 <= sort_order <= 100_000:
+            raise ToolError("sort_order должен быть целым числом от -100000 до 100000")
+        if custom_name is not None and (not isinstance(custom_name, str) or len(custom_name) > 200):
+            raise ToolError("custom_name должен быть строкой не длиннее 200 символов или null")
+        result = await admin_api("PUT", sync_path(f"/api/admin/servers/{_path_part(server_id)}", sync_drive), {
             "custom_name": custom_name, "hidden": hidden, "sort_order": sort_order,
         })
+        if isinstance(result, dict) and isinstance(result.get("server"), dict):
+            server = result["server"]
+            server["server_id"] = server.pop("id", server_id)
+        return result
 
-    @mcp.tool()
-    async def bulk_update_servers(servers: list[dict[str, Any]], confirm: bool) -> dict[str, Any]:
-        """Applies staged global server name, visibility and order edits in one transaction and one Drive sync."""
+    @safe_tool()
+    async def bulk_update_servers(servers: list[dict[str, Any]], confirm: bool,
+                                  sync_drive: bool = False) -> dict[str, Any]:
+        """Пакетно задаёт имя, видимость и порядок серверов. Drive обновляется при sync_drive=true."""
         await require_confirm(confirm)
-        if not servers or len(servers) > 500:
-            raise ToolError("Передай от 1 до 500 серверов")
-        return await admin_api("POST", "/api/admin/servers/batch", {"servers": servers})
+        updates = server_edits(servers, global_edit=True)
+        return await admin_api("POST", sync_path("/api/admin/servers/batch", sync_drive), {"servers": updates})
 
-    @mcp.tool()
+    @safe_tool()
     async def bulk_rename_servers(
         server_ids: list[str], prefix: str = "", suffix: str = "", find_text: str = "",
-        replace_text: str = "", confirm: bool = False,
+        replace_text: str = "", confirm: bool = False, sync_drive: bool = False,
     ) -> dict[str, Any]:
-        """Renames selected global servers with prefix/suffix or find-and-replace; persists all names in one sync."""
+        """Переименовывает выбранные серверы через префикс/суффикс или замену текста; sync_drive включает доставку."""
         await require_confirm(confirm)
         ids = _validate_server_ids(server_ids)
+        if any(not isinstance(value, str) for value in (prefix, suffix, find_text, replace_text)):
+            raise ToolError("prefix, suffix, find_text и replace_text должны быть строками")
         if not prefix and not suffix and not find_text:
             raise ToolError("Укажи prefix, suffix или find_text для переименования")
-        catalog = await admin_api("GET", "/api/admin/servers?cached=1")
-        selected = {str(item["id"]): item for item in catalog.get("servers", []) if str(item.get("id")) in set(ids)}
+        catalog = await server_page(fields=["server_id", "name", "original_name", "custom_name", "hidden", "sort_order"],
+                                    limit=500, offset=0)
+        selected = {str(item["server_id"]): item for item in catalog.get("servers", []) if str(item.get("server_id")) in set(ids)}
         if len(selected) != len(ids):
             raise ToolError("Один или несколько серверов отсутствуют в каталоге")
         items = []
         for server_id in ids:
             server = selected[server_id]
-            base_name = str(server.get("custom_name") or server.get("original_name") or "")
+            base_name = str(server.get("custom_name") or server.get("original_name") or server.get("name") or "")
             if find_text:
                 base_name = base_name.replace(find_text, replace_text)
             name = (prefix + base_name + suffix)[:200]
             items.append({"server_id": server_id, "custom_name": name,
                           "hidden": bool(server.get("hidden")), "sort_order": int(server.get("sort_order", 0))})
-        return await admin_api("POST", "/api/admin/servers/batch", {"servers": items})
+        return await admin_api("POST", sync_path("/api/admin/servers/batch", sync_drive), {"servers": items})
 
-    @mcp.tool()
-    async def bulk_set_server_visibility(server_ids: list[str], hidden: bool, confirm: bool) -> dict[str, Any]:
-        """Hides or shows selected global servers for every subscriber in one sync. Requires confirm=true."""
+    @safe_tool()
+    async def bulk_set_server_visibility(server_ids: list[str], hidden: bool, confirm: bool,
+                                         sync_drive: bool = False) -> dict[str, Any]:
+        """Показывает или скрывает выбранные серверы у всех пользователей; sync_drive включает доставку."""
         await require_confirm(confirm)
-        return await admin_api("POST", "/api/admin/servers/bulk", {
+        if not isinstance(hidden, bool):
+            raise ToolError("hidden должен быть true или false")
+        return await admin_api("POST", sync_path("/api/admin/servers/bulk", sync_drive), {
             "server_ids": _validate_server_ids(server_ids), "hidden": hidden,
         })
 
-    @mcp.tool()
-    async def refresh_server_sources(confirm: bool) -> dict[str, Any]:
-        """Fetches both provider sources, rebuilds ordering and sends one Drive sync. Requires confirm=true."""
+    @safe_tool()
+    async def refresh_server_sources(confirm: bool, sync_drive: bool = False) -> dict[str, Any]:
+        """Обновляет оба источника и каталог. sync_drive=true отдельно запускает обновление профилей."""
         await require_confirm(confirm)
-        return await admin_api("POST", "/api/admin/servers/refresh", {})
+        return await admin_api("POST", sync_path("/api/admin/servers/refresh", sync_drive), {})
 
-    @mcp.tool()
-    async def clear_server_cache(confirm: bool) -> dict[str, Any]:
-        """Rebuilds the server catalog/order from both providers while preserving retained names/visibility. Requires confirm=true."""
+    @safe_tool()
+    async def clear_server_cache(confirm: bool, sync_drive: bool = False) -> dict[str, Any]:
+        """Перестраивает каталог из обоих источников, сохраняя имена и видимость. sync_drive включает обновление профилей."""
         await require_confirm(confirm)
-        return await admin_api("POST", "/api/admin/cache/refresh", {})
+        return await admin_api("POST", sync_path("/api/admin/cache/refresh", sync_drive), {})
 
-    @mcp.tool()
+    @safe_tool()
     async def list_subscription_servers(user_id: int) -> dict[str, Any]:
-        """Lists the global catalog with this subscription's custom server names and visibility overrides."""
-        return await admin_api("GET", f"/api/admin/users/{user_id}/servers")
+        """Быстро показывает каталог с именами и настройками видимости этой подписки."""
+        _validate_ids([user_id])
+        async with main_database() as pool:
+            async with pool.acquire() as conn:
+                if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)", user_id):
+                    raise ToolError("Подписка не найдена")
+                rows = await conn.fetch("""SELECT s.id AS server_id,s.original_name,
+                    COALESCE(us.custom_name,s.custom_name,s.original_name) AS name,
+                    us.custom_name AS custom_name,us.hidden AS user_hidden,s.hidden AS global_hidden,
+                    COALESCE(us.hidden,s.hidden) AS hidden,s.source,s.sort_order,s.present_upstream
+                    FROM servers s LEFT JOIN user_servers us ON us.user_id=$1 AND us.server_id=s.id
+                    WHERE s.present_upstream=TRUE
+                    ORDER BY CASE WHEN s.source='sas' THEN 1 ELSE 0 END,s.sort_order,s.id""", user_id)
+        return {"user_id": user_id, "servers": [panel._serialize(row) for row in rows]}
 
-    @mcp.tool()
-    async def bulk_update_subscription_servers(
-        user_id: int, servers: list[dict[str, Any]], confirm: bool,
+    @safe_tool()
+    async def set_subscription_visible_servers(
+        user_id: int, server_ids: list[str], confirm: bool, sync_drive: bool = False,
     ) -> dict[str, Any]:
-        """Stages per-subscription server names and visibility and saves them with one Drive sync."""
+        """Оставляет в профиле пользователя только выбранные серверы; остальные скрывает только у него."""
         await require_confirm(confirm)
-        if not servers or len(servers) > 500:
-            raise ToolError("Передай от 1 до 500 серверов")
-        return await admin_api("POST", f"/api/admin/users/{user_id}/servers/batch", {"servers": servers})
+        _validate_ids([user_id])
+        ids = _validate_server_ids(server_ids)
+        async with main_database() as pool:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    include_sas = await conn.fetchval("SELECT include_sas FROM users WHERE id=$1", user_id)
+                    if include_sas is None:
+                        raise ToolError("Подписка не найдена")
+                    found = await conn.fetchval("SELECT count(*) FROM servers WHERE present_upstream=TRUE AND id=ANY($1::text[])", ids)
+                    if int(found or 0) != len(ids):
+                        raise ToolError("Один или несколько выбранных серверов отсутствуют в каталоге")
+                    includes_sas = await conn.fetchval(
+                        "SELECT EXISTS(SELECT 1 FROM servers WHERE id=ANY($1::text[]) AND source='sas')", ids)
+                    if includes_sas and not bool(include_sas):
+                        raise ToolError("Подписка исключает SAS-серверы. Сначала включи include_sas=true.")
+                    await conn.execute("""INSERT INTO user_servers(user_id,server_id,hidden,custom_name)
+                        SELECT $1,id,NOT (id=ANY($2::text[])),NULL FROM servers WHERE present_upstream=TRUE
+                        ON CONFLICT(user_id,server_id) DO UPDATE SET hidden=EXCLUDED.hidden""", user_id, ids)
+        return {"user_id": user_id, "visible_server_ids": ids, "drive_sync": await direct_drive_sync([user_id], sync_drive)}
 
-    @mcp.tool()
+    @safe_tool()
+    async def bulk_update_subscription_servers(
+        user_id: int, servers: list[dict[str, Any]], confirm: bool, sync_drive: bool = False,
+    ) -> dict[str, Any]:
+        """Пакетно меняет имена и видимость серверов одной подписки; sync_drive включает доставку."""
+        await require_confirm(confirm)
+        _validate_ids([user_id])
+        updates = server_edits(servers, global_edit=False)
+        return await admin_api("POST", sync_path(f"/api/admin/users/{user_id}/servers/batch", sync_drive), {"servers": updates})
+
+    @safe_tool()
+    async def add_placeholder_server(
+        name: str, user_ids: list[int] | None = None, all_users: bool = False,
+        confirm: bool = False, sync_drive: bool = False,
+    ) -> dict[str, Any]:
+        """Добавляет нерабочую именованную заглушку в подписки выбранных пользователей или всех пользователей."""
+        await require_confirm(confirm)
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+            raise ToolError("name должен содержать от 1 до 120 символов")
+        if all_users == bool(user_ids):
+            raise ToolError("Укажи либо all_users=true, либо список user_ids")
+        ids = None if all_users else _validate_ids(user_ids or [])
+        async with main_database() as pool:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    if all_users:
+                        row = await conn.fetchrow(
+                            "INSERT INTO subscription_stubs(user_id,name) VALUES(NULL,$1) RETURNING id,user_id,name,created_at",
+                            name.strip(),
+                        )
+                        targets = [int(item["id"]) for item in await conn.fetch(
+                            "SELECT id FROM users WHERE status='active' ORDER BY id")]
+                    else:
+                        found = await conn.fetchval("SELECT count(*) FROM users WHERE id=ANY($1::bigint[])", ids)
+                        if int(found or 0) != len(ids):
+                            raise ToolError("Один или несколько пользователей не найдены")
+                        rows = await conn.fetch("""INSERT INTO subscription_stubs(user_id,name)
+                            SELECT id,$2 FROM users WHERE id=ANY($1::bigint[]) RETURNING id,user_id,name,created_at""", ids, name.strip())
+                        targets = ids
+        return {"placeholders": [panel._serialize(row) for row in ([row] if all_users else rows)],
+                "scope": "all_users" if all_users else "selected_users", "user_ids": targets,
+                "drive_sync": await direct_drive_sync(None if all_users else targets, sync_drive)}
+
+    @safe_tool()
+    async def list_placeholder_servers(user_id: int | None = None) -> dict[str, Any]:
+        """Показывает глобальные и персональные заглушки; при user_id — только применимые к этому профилю."""
+        if user_id is not None:
+            _validate_ids([user_id])
+        async with main_database() as pool:
+            async with pool.acquire() as conn:
+                if user_id is not None and not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)", user_id):
+                    raise ToolError("Подписка не найдена")
+                if user_id is None:
+                    rows = await conn.fetch("SELECT id,user_id,name,created_at FROM subscription_stubs ORDER BY id")
+                else:
+                    rows = await conn.fetch("""SELECT id,user_id,name,created_at FROM subscription_stubs
+                        WHERE user_id IS NULL OR user_id=$1 ORDER BY id""", user_id)
+        return {"placeholders": [panel._serialize(row) for row in rows]}
+
+    @safe_tool()
+    async def remove_placeholder_server(
+        placeholder_id: int, confirm: bool, sync_drive: bool = False,
+    ) -> dict[str, Any]:
+        """Удаляет заглушку по её ID и при sync_drive=true обновляет затронутые профили."""
+        await require_confirm(confirm)
+        if isinstance(placeholder_id, bool) or not isinstance(placeholder_id, int) or placeholder_id < 1:
+            raise ToolError("placeholder_id должен быть положительным целым числом")
+        async with main_database() as pool:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    row = await conn.fetchrow("DELETE FROM subscription_stubs WHERE id=$1 RETURNING user_id", placeholder_id)
+                    if row is None:
+                        raise ToolError("Заглушка не найдена")
+                    targets = ([int(item["id"]) for item in await conn.fetch("SELECT id FROM users WHERE status='active'")]
+                               if row["user_id"] is None else [int(row["user_id"])])
+        return {"removed": placeholder_id, "drive_sync": await direct_drive_sync(
+            None if row["user_id"] is None else targets, sync_drive)}
+
+    @safe_tool()
     async def get_settings() -> dict[str, Any]:
         """Reads primary panel configuration and safe integration readiness flags."""
         return await admin_api("GET", "/api/admin/settings?cached=1")
 
-    @mcp.tool()
-    async def update_settings(values: dict[str, Any], confirm: bool) -> dict[str, Any]:
+    @safe_tool()
+    async def update_settings(values: dict[str, Any], confirm: bool,
+                              sync_drive: bool = False) -> dict[str, Any]:
         """Updates allowed panel settings using the existing validation and profile delivery logic. Requires confirm=true."""
         await require_confirm(confirm)
-        if not values:
+        if not isinstance(values, dict) or not values:
             raise ToolError("Передай хотя бы одну настройку")
         if "device_limit_for_new_users" in values:
             raise ToolError("Настройка Happ-лимита для новых подписок доступна только в админ-панели, не через MCP")
-        return _public(await admin_api("PUT", "/api/admin/settings", {"values": values}))
+        return _public(await admin_api("PUT", sync_path("/api/admin/settings", sync_drive), {"values": values}))
 
-    @mcp.tool()
+    @safe_tool()
     async def sync_drive_now(confirm: bool) -> dict[str, Any]:
         """Runs immediate synchronization for all profiles through the configured Apps Script integration."""
         await require_confirm(confirm)

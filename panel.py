@@ -21,7 +21,7 @@ import secrets
 import time
 import unicodedata
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import asyncpg
@@ -1241,6 +1241,8 @@ class PanelState:
         self.test_geo_file_cache: dict[str, tuple[bytes, float]] = {}
         self.test_geo_file_lock = asyncio.Lock()
         self.upstream_lock = asyncio.Lock()
+        self.catalog_refresh_locks = {"main": asyncio.Lock(), "test": asyncio.Lock()}
+        self.catalog_refreshed_at = {"main": 0.0, "test": 0.0}
         self.login_fails: dict[str, tuple[int, float]] = {}
         self.happ_tasks: set[asyncio.Task] = set()
         self._main_drive_sync_task: asyncio.Task | None = None
@@ -1909,14 +1911,8 @@ def _subscription_announcement(expires_at: datetime | None, public_id: str, now:
 
 
 async def _release_expired_public_ids(conn) -> int:
-    """Forget public IDs as soon as a profile is expired, disabled, or revoked."""
-    result = await conn.execute("""UPDATE users SET public_id=NULL
-        WHERE public_id IS NOT NULL AND
-          (status<>'active' OR enabled=FALSE OR (expires_at IS NOT NULL AND expires_at<=now()))""")
-    try:
-        return int(result.rsplit(' ', 1)[-1])
-    except (AttributeError, ValueError):
-        return 0
+    """Keep assigned public IDs reserved until the subscription row is deleted."""
+    return 0
 
 
 async def _ensure_public_id(conn, user_id: int) -> str | None:
@@ -1930,8 +1926,6 @@ async def _ensure_public_id(conn, user_id: int) -> str | None:
         active = (bool(user['enabled']) and user['status'] == 'active'
                   and (expires_at is None or expires_at > datetime.now(timezone.utc)))
         if not active:
-            if user['public_id'] is not None:
-                await conn.execute('UPDATE users SET public_id=NULL WHERE id=$1', user_id)
             return None
         if user['public_id']:
             return str(user['public_id'])
@@ -2179,6 +2173,7 @@ async def _sync_servers(conn, body: bytes, *, primary_body: bytes | None = None,
 
         await conn.execute("""UPDATE servers SET present_upstream=FALSE
             WHERE present_upstream=TRUE AND NOT (id=ANY($1::text[]))""", list(incoming_ids))
+        upsert_rows = []
         for server in parsed:
             server_id = str(server["id"])
             provider_order = provider_order_by_id[server_id]
@@ -2219,13 +2214,16 @@ async def _sync_servers(conn, body: bytes, *, primary_body: bytes | None = None,
                 # resurfacing if an admin later clears or changes a current name.
                 await conn.execute("DELETE FROM servers WHERE id=ANY($2::text[]) AND id<>$1",
                                    server["id"], old_ids)
-            await conn.execute("""INSERT INTO servers(id,original_name,source_key,source,sort_order,provider_order,
+            upsert_rows.append((
+                server["id"], server["name"], server["source_key"], server["source"], sort_order,
+                provider_order_by_id[server_id],
+            ))
+        if upsert_rows:
+            await conn.executemany("""INSERT INTO servers(id,original_name,source_key,source,sort_order,provider_order,
                 present_upstream,last_seen_at) VALUES($1,$2,$3,$4,$5,$6,TRUE,now())
                 ON CONFLICT(id) DO UPDATE SET original_name=EXCLUDED.original_name,
                 source_key=EXCLUDED.source_key,source=EXCLUDED.source,present_upstream=TRUE,
-                last_seen_at=now(),provider_order=EXCLUDED.provider_order""",
-                server["id"], server["name"], server["source_key"], server["source"], sort_order,
-                provider_order_by_id[server_id])
+                last_seen_at=now(),provider_order=EXCLUDED.provider_order""", upsert_rows)
         if reset_sources:
             await _reset_server_order(conn, parsed, sources=reset_sources)
         # Remove long-gone provider entries and their personal overrides only
@@ -2555,14 +2553,14 @@ def _request_wants_subscription(request: Request) -> bool:
     return "text/html" not in request.headers.get("accept", "").lower()
 
 
-def _xray_placeholder_outbound(reason: str) -> dict:
+def _xray_placeholder_outbound(reason: str, tag: str = "securex-placeholder") -> dict:
     return {
-        "tag": "securex-placeholder",
         "protocol": "vless",
         "settings": {"vnext": [{"address": "127.0.0.1", "port": 1,
                                   "users": [{"id": "00000000-0000-0000-0000-000000000000",
                                              "encryption": "none"}]}]},
         "streamSettings": {"network": "tcp", "security": "none"},
+        "tag": tag,
         "remarks": reason,
     }
 
@@ -2603,14 +2601,28 @@ async def _build_manifest_json(conn, user, body: bytes, servers: list[dict]) -> 
             # activation gate by publishing only a non-working outbound.
             reason = "Подтвердите устройство" + (" · ТЕСТ" if test_mode else "")
             meta = copy.deepcopy(document.get("meta")) if isinstance(document.get("meta"), dict) else None
-            document = {"outbounds": [_xray_placeholder_outbound(reason)]}
+            stubs = await conn.fetch(
+                "SELECT id,name FROM subscription_stubs WHERE user_id IS NULL OR user_id=$1 ORDER BY id",
+                user["id"],
+            )
+            outbounds = [_xray_placeholder_outbound(reason)]
+            outbounds.extend(_xray_placeholder_outbound(str(stub["name"]), f"securex-stub-{int(stub['id'])}")
+                             for stub in stubs)
+            document = {"outbounds": outbounds}
             if meta is not None:
                 document["meta"] = meta
             return _serialize_xray_document(document)
 
     if not active:
         meta = copy.deepcopy(document.get("meta")) if isinstance(document.get("meta"), dict) else None
-        document = {"outbounds": [_xray_placeholder_outbound(reason)]}
+        stubs = await conn.fetch(
+            "SELECT id,name FROM subscription_stubs WHERE user_id IS NULL OR user_id=$1 ORDER BY id",
+            user["id"],
+        )
+        outbounds = [_xray_placeholder_outbound(reason)]
+        outbounds.extend(_xray_placeholder_outbound(str(stub["name"]), f"securex-stub-{int(stub['id'])}")
+                         for stub in stubs)
+        document = {"outbounds": outbounds}
         if meta is not None:
             document["meta"] = meta
         return _serialize_xray_document(document)
@@ -2709,15 +2721,28 @@ async def _build_manifest_json(conn, user, body: bytes, servers: list[dict]) -> 
             if first_visible_outbound is None:
                 first_visible_outbound = copy.deepcopy(node)
 
-    if not visible_count:
+    stubs = await conn.fetch(
+        "SELECT id,name FROM subscription_stubs WHERE user_id IS NULL OR user_id=$1 ORDER BY id",
+        user["id"],
+    )
+    if not visible_count and not stubs:
         raise HTTPException(502, "Для этой подписки нет доступных серверов. Обновите список серверов и проверьте, что они не скрыты.")
 
+    geo_state = None
     if test_mode:
         geo_state = await conn.fetchrow(
             "SELECT activated_at,geo_device_limit FROM test_geo_state WHERE user_id=$1", user["id"])
         if geo_state and geo_state["geo_device_limit"] is not None and geo_state["activated_at"] is None:
+            if first_visible_outbound is None:
+                raise HTTPException(502, "Нет рабочего тестового сервера для начальной подписки")
             first_visible_outbound["remarks"] = "Скачать geo-файлы · ТЕСТ"
             output_outbounds = [first_visible_outbound]
+
+    if not (test_mode and geo_state and geo_state["geo_device_limit"] is not None
+            and geo_state["activated_at"] is None):
+        for stub in stubs:
+            output_outbounds.append(_xray_placeholder_outbound(
+                str(stub["name"]), f"securex-stub-{int(stub['id'])}"))
 
     document["outbounds"] = output_outbounds
     return _serialize_xray_document(document)
@@ -2797,6 +2822,14 @@ async def build_manifest_content(conn, user, body: bytes, headers: dict, setting
                 "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?type=tcp&encryption=none#" +
                 quote("Подтвердите устройство" + (" · ТЕСТ" if test_mode else ""), safe=""),
             ])
+            stubs = await conn.fetch(
+                "SELECT id,name FROM subscription_stubs WHERE user_id IS NULL OR user_id=$1 ORDER BY id",
+                user["id"],
+            )
+            lines.extend(
+                "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?type=tcp&encryption=none#"
+                + quote(str(stub["name"]), safe="") for stub in stubs
+            )
             return "\n".join(lines) + "\n"
         geo_locked = False
         if test_mode:
@@ -2848,7 +2881,15 @@ async def build_manifest_content(conn, user, body: bytes, headers: dict, setting
             server_lines.append(rename_server_uri(server["uri"], name))
             if first_visible_uri is None:
                 first_visible_uri = server["uri"]
-        if not server_lines:
+        stubs = await conn.fetch(
+            "SELECT id,name FROM subscription_stubs WHERE user_id IS NULL OR user_id=$1 ORDER BY id",
+            user["id"],
+        )
+        stub_lines = [
+            "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?type=tcp&encryption=none#"
+            + quote(str(stub["name"]), safe="") for stub in stubs
+        ]
+        if not server_lines and not stub_lines:
             # Do not let Apps Script replace a working Drive profile with a
             # metadata-only file that Happ rejects as having no server links.
             raise HTTPException(502, "Для этой подписки нет доступных серверов. Обновите список серверов и проверьте, что они не скрыты.")
@@ -2857,11 +2898,21 @@ async def build_manifest_content(conn, user, body: bytes, headers: dict, setting
                 raise HTTPException(502, "Нет рабочего тестового сервера для начальной подписки")
             server_lines = [rename_server_uri(first_visible_uri, "Скачать geo-файлы · ТЕСТ")]
         lines.extend(server_lines)
+        if not geo_locked:
+            lines.extend(stub_lines)
     else:
         reason = "Время подписки закончилось" if expired else "Подписка отключена"
         if test_mode:
             reason += " · ТЕСТ"
         lines.append("vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?type=tcp&encryption=none#" + quote(reason, safe=""))
+        stubs = await conn.fetch(
+            "SELECT id,name FROM subscription_stubs WHERE user_id IS NULL OR user_id=$1 ORDER BY id",
+            user["id"],
+        )
+        lines.extend(
+            "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?type=tcp&encryption=none#"
+            + quote(str(stub["name"]), safe="") for stub in stubs
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -3118,7 +3169,7 @@ async def users_list(request: Request):
 
 @router.get("/api/admin/users/by-public-id/{public_id}")
 async def users_get_by_public_id(public_id: str, request: Request):
-    """Look up one current primary subscription by the six-character profile ID."""
+    """Look up a retained primary subscription ID, including disabled or expired rows."""
     _auth(request)
     if _test_environment.get():
         raise HTTPException(404, "Not found")
@@ -3128,8 +3179,7 @@ async def users_get_by_public_id(public_id: str, request: Request):
 
     pool = await state.db()
     async with pool.acquire() as conn:
-        # Release expired or disabled IDs before lookup, so an old profile ID
-        # cannot continue to resolve after its subscription has ended.
+        # Keep the identifier resolvable until the subscription row is deleted.
         await _release_expired_public_ids(conn)
         row = await conn.fetchrow("""SELECT u.id,u.public_id,u.name,u.note,u.status,u.enabled,
                 u.created_at,u.expires_at,u.last_synced_at,u.last_sync_error,
@@ -3139,7 +3189,7 @@ async def users_get_by_public_id(public_id: str, request: Request):
             FROM users u LEFT JOIN subscription_activation a ON a.user_id=u.id
             WHERE u.public_id=$1""", code)
     if not row:
-        raise HTTPException(404, "Активная подписка с таким ID не найдена")
+        raise HTTPException(404, "Подписка с таким ID не найдена; возможно, она удалена")
     user = dict(row)
     expires_at = user["expires_at"]
     user["remaining_days"] = (None if expires_at is None else
@@ -3279,7 +3329,7 @@ async def activation_limit_update(user_id: int, data: TestActivationLimitBody, r
 
 
 @router.post("/api/admin/users/{user_id}/activation/reset")
-async def activation_reset(user_id: int, request: Request, background_tasks: BackgroundTasks):
+async def activation_reset(user_id: int, request: Request):
     _auth(request, csrf=True)
     scope = _activation_scope()
     test_mode = bool(scope["test_mode"])
@@ -3308,15 +3358,13 @@ async def activation_reset(user_id: int, request: Request, background_tasks: Bac
     if not row:
         raise HTTPException(404, "Render-активация не включена для этой подписки")
     activation_url = _activation_url(user_id, nonce, str(request.base_url).rstrip("/"), test_mode=test_mode)
+    drive_sync = await _maybe_drive_sync(request, [user_id])
     if test_mode:
-        drive_sync = await state.request_drive_sync([user_id])
         return {"ok": True, "activation_id": _activation_id(user_id, test_mode=True),
                 "activation_url": activation_url, "drive_sync": drive_sync}
-    background_tasks.add_task(state.push_drive_sync, [user_id])
     return {"ok": True, "activation_id": _main_activation_id(user_id),
             "activation_url": activation_url, "registered_count": 0,
-            "drive_sync": {"ok": True, "pending": True,
-                           "message": "Ссылка сохранена; обновление профиля Google Drive запущено в фоне."}}
+            "drive_sync": drive_sync}
 
 
 async def activation_device_delete(user_id: int, device_hash: str, request: Request,
@@ -3344,11 +3392,9 @@ async def activation_device_delete(user_id: int, device_hash: str, request: Requ
                 await conn.execute("""UPDATE subscription_activation SET activated_at=NULL,drive_ready_at=NULL,
                     drive_generation=drive_generation+1,updated_at=now()
                     WHERE user_id=$1""", user_id)
-    if needs_drive_sync:
-        background_tasks.add_task(state.push_drive_sync, [user_id])
+    drive_sync = await _maybe_drive_sync(request, [user_id]) if needs_drive_sync else None
     return {"ok": True, "removed": True, "registered_count": remaining,
-            "drive_sync": {"ok": True, "pending": needs_drive_sync,
-                           "message": "Профиль Google Drive обновляется." if needs_drive_sync else None}}
+            "drive_sync": drive_sync}
 
 
 @router.post("/api/admin/users/{user_id}/activation/retry")
@@ -3388,6 +3434,27 @@ async def activation_qr(user_id: int, request: Request):
     svg = _drive_qr_svg(activation_url)
     return Response(content=svg, media_type="image/svg+xml", headers={
         "Cache-Control": "no-store", "Content-Disposition": "inline; filename=activation-qr.svg"})
+
+
+def _drive_sync_requested(request: Request) -> bool:
+    raw = request.query_params.get("sync_drive")
+    if raw is None:
+        # Existing panel clients depend on automatic delivery. MCP passes an
+        # explicit false by default and can opt in for each mutation.
+        return True
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise HTTPException(422, "sync_drive должен быть true или false")
+
+
+async def _maybe_drive_sync(request: Request, user_ids: list[int] | None = None) -> dict:
+    if not _drive_sync_requested(request):
+        return {"ok": True, "skipped": True,
+                "message": "Синхронизация Drive не запрошена; запусти её отдельным действием после пакетных изменений."}
+    return await state.request_drive_sync(user_ids)
 
 
 @router.post("/api/admin/users")
@@ -3448,7 +3515,7 @@ async def users_create(data: UserBody, request: Request):
                 VALUES($1,$2,$3,$4)""", row["id"], nonce, token_hash, data.activation_limit)
     # A new subscription has no Drive file ID yet. sync_report schedules the
     # Happ counter after Apps Script confirms the file was created.
-    drive_sync = await state.request_drive_sync([row["id"]])
+    drive_sync = await _maybe_drive_sync(request, [int(row["id"])])
     return {"user": _serialize(row), "drive_sync": drive_sync}
 
 
@@ -3490,7 +3557,6 @@ async def users_update(user_id: int, data: UserBody, request: Request):
             bool(test_mode and data.test_activation_enabled) or
             bool(not test_mode and data.activation_enabled))
         row = await conn.fetchrow("""UPDATE users SET name=$2,note=$3,enabled=$4,expires_at=$5,
-            public_id=CASE WHEN $4=FALSE OR ($5 IS NOT NULL AND $5<=now()) THEN NULL ELSE public_id END,
             title_override=$6,
             traffic_limit_bytes=$7,
             hide_traffic_usage=CASE WHEN slug='legacy' OR drive_file_id=$9 THEN FALSE ELSE COALESCE($8,hide_traffic_usage) END,
@@ -3551,7 +3617,7 @@ async def users_update(user_id: int, data: UserBody, request: Request):
     if (row["device_limit"] is not None and old_limit["drive_file_id"]
             and not (test_mode and data.test_activation_enabled)):
         _schedule_limited_link(user_id)
-    drive_sync = await state.request_drive_sync([user_id])
+    drive_sync = await _maybe_drive_sync(request, [user_id])
     return {"user": _serialize(row), "drive_sync": drive_sync}
 
 
@@ -3560,9 +3626,9 @@ async def users_delete(user_id: int, request: Request):
     _auth(request, csrf=True)
     pool = await state.db()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("UPDATE users SET status='pending_delete',enabled=FALSE,public_id=NULL,updated_at=now() WHERE id=$1 RETURNING id", user_id)
+        row = await conn.fetchrow("UPDATE users SET status='pending_delete',enabled=FALSE,updated_at=now() WHERE id=$1 RETURNING id", user_id)
     if not row: raise HTTPException(404, "Пользователь не найден")
-    drive_sync = await state.request_drive_sync([user_id])
+    drive_sync = await _maybe_drive_sync(request, [user_id])
     return {"ok": True, "status": "pending_delete", "drive_sync": drive_sync}
 
 
@@ -4045,23 +4111,41 @@ async def drive_sync_now(request: Request):
 @router.get("/api/admin/servers")
 async def servers_list(request: Request):
     _auth(request)
-    if request.query_params.get("cached") == "1":
-        body = state.combined_body or state.upstream_body
-        if body is None:
-            raise HTTPException(503, "Снимок источников ещё не загружен. Сначала обнови источники.")
-    else:
+    cached = request.query_params.get("cached") == "1"
+    body = None
+    if not cached:
         body, _, stale = await state.fetch_upstream()
         if stale:
             raise HTTPException(503, "Не удалось обновить список серверов из апстрима. Повторите позже.")
     pool = await state.db()
     async with pool.acquire() as conn:
-        await _sync_servers(conn, body, primary_body=state.upstream_body, sas_body=state.sas_body)
+        if not cached:
+            await _sync_servers(conn, body, primary_body=state.upstream_body, sas_body=state.sas_body)
         order_sql = "CASE WHEN source='sas' THEN 1 ELSE 0 END,sort_order,id"
         rows = await conn.fetch(f"SELECT * FROM servers WHERE present_upstream=TRUE ORDER BY {order_sql}")
     return {"servers": [_serialize(r) for r in rows]}
 
 
 async def _refresh_server_catalog() -> tuple[list[dict], dict[str, int]]:
+    environment = "test" if _test_environment.get() else "main"
+    lock = state.catalog_refresh_locks[environment]
+    async with lock:
+        # Collapse close repeated refresh clicks into one upstream fetch and
+        # one catalog write. Return the committed database snapshot to waiters.
+        if time.monotonic() - state.catalog_refreshed_at[environment] < 5:
+            pool = await state.db()
+            async with pool.acquire() as conn:
+                rows = await conn.fetch("SELECT id,source FROM servers WHERE present_upstream=TRUE")
+            servers = [{"id": str(row["id"]), "source": row["source"]} for row in rows]
+            counts = {"secure_x": sum(item["source"] != "sas" for item in servers),
+                      "sas": sum(item["source"] == "sas" for item in servers)}
+            return servers, counts
+        result = await _refresh_server_catalog_unlocked()
+        state.catalog_refreshed_at[environment] = time.monotonic()
+        return result
+
+
+async def _refresh_server_catalog_unlocked() -> tuple[list[dict], dict[str, int]]:
     fields = state._FEED_CACHE_FIELDS
     environment = "test" if _test_environment.get() else "main"
     cache = state._feed_caches[environment]
@@ -4100,7 +4184,9 @@ async def servers_update(server_id: str, data: ServerBody, request: Request):
         async with _server_catalog_transaction(conn):
             row = await conn.fetchrow("UPDATE servers SET custom_name=$2,hidden=$3,sort_order=$4 WHERE id=$1 AND present_upstream=TRUE RETURNING *", server_id, data.custom_name, data.hidden, data.sort_order)
     if not row: raise HTTPException(404, "Сервер не найден")
-    return {"server": _serialize(row), "drive_sync": await state.request_drive_sync()}
+    server = _serialize(row)
+    server["server_id"] = server["id"]
+    return {"server": server, "drive_sync": await _maybe_drive_sync(request)}
 
 
 class BulkServerBody(BaseModel):
@@ -4117,13 +4203,14 @@ async def servers_batch(data: ServerBatchBody, request: Request):
     pool = await state.db()
     async with pool.acquire() as conn:
         async with _server_catalog_transaction(conn):
-            for item in data.servers:
-                row = await conn.fetchrow("""UPDATE servers SET custom_name=$2,hidden=$3,sort_order=$4
-                    WHERE id=$1 AND present_upstream=TRUE RETURNING id""",
-                    item.server_id, item.custom_name, item.hidden, item.sort_order)
-                if not row:
-                    raise HTTPException(409, "Один из серверов уже отсутствует в источнике. Обновите каталог и повторите.")
-    return {"ok": True, "updated": len(data.servers), "drive_sync": await state.request_drive_sync()}
+            found = await conn.fetchval(
+                "SELECT count(*) FROM servers WHERE present_upstream=TRUE AND id=ANY($1::text[])", ids)
+            if int(found or 0) != len(ids):
+                raise HTTPException(409, "Один из серверов уже отсутствует в источнике. Обновите каталог и повторите.")
+            await conn.executemany("""UPDATE servers SET custom_name=$2,hidden=$3,sort_order=$4
+                WHERE id=$1 AND present_upstream=TRUE""",
+                [(item.server_id, item.custom_name, item.hidden, item.sort_order) for item in data.servers])
+    return {"ok": True, "updated": len(data.servers), "drive_sync": await _maybe_drive_sync(request)}
 
 
 @router.post("/api/admin/servers/bulk")
@@ -4133,7 +4220,7 @@ async def servers_bulk(data: BulkServerBody, request: Request):
     async with pool.acquire() as conn:
         async with _server_catalog_transaction(conn):
             result = await conn.execute("UPDATE servers SET hidden=$1 WHERE id=ANY($2::text[]) AND present_upstream=TRUE", data.hidden, data.server_ids)
-    return {"ok": True, "updated": int(result.rsplit(" ", 1)[-1]), "drive_sync": await state.request_drive_sync()}
+    return {"ok": True, "updated": int(result.rsplit(" ", 1)[-1]), "drive_sync": await _maybe_drive_sync(request)}
 
 
 @router.post("/api/admin/servers/refresh")
@@ -4141,7 +4228,7 @@ async def servers_refresh(request: Request):
     _auth(request, csrf=True)
     servers, source_counts = await _refresh_server_catalog()
     return {"count": len(servers), "source_counts": source_counts, "order_reset": True,
-            "drive_sync": await state.request_drive_sync()}
+            "drive_sync": await _maybe_drive_sync(request)}
 
 
 @router.post("/api/admin/cache/refresh")
@@ -4149,7 +4236,7 @@ async def admin_cache_refresh(request: Request):
     _auth(request, csrf=True)
     servers, source_counts = await _refresh_server_catalog()
     return {"ok": True, "count": len(servers), "source_counts": source_counts, "order_reset": True,
-            "drive_sync": await state.request_drive_sync()}
+            "drive_sync": await _maybe_drive_sync(request)}
 
 
 @router.put("/api/admin/users/{user_id}/servers/{server_id}")
@@ -4163,7 +4250,7 @@ async def user_server_update(user_id: int, server_id: str, data: UserServerBody,
         if not server_exists: raise HTTPException(404, "Сервер больше не находится в апстриме")
         await conn.execute("""INSERT INTO user_servers(user_id,server_id,hidden,custom_name) VALUES($1,$2,$3,$4)
             ON CONFLICT(user_id,server_id) DO UPDATE SET hidden=EXCLUDED.hidden,custom_name=EXCLUDED.custom_name""", user_id, server_id, data.hidden, data.custom_name)
-    return {"ok": True, "drive_sync": await state.request_drive_sync([user_id])}
+    return {"ok": True, "drive_sync": await _maybe_drive_sync(request, [user_id])}
 
 
 @router.post("/api/admin/users/{user_id}/servers/batch")
@@ -4177,27 +4264,35 @@ async def user_servers_batch(user_id: int, data: UserServerBatchBody, request: R
         async with conn.transaction():
             if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)", user_id):
                 raise HTTPException(404, "Пользователь не найден")
+            found = await conn.fetchval(
+                "SELECT count(*) FROM servers WHERE present_upstream=TRUE AND id=ANY($1::text[])", ids)
+            if int(found or 0) != len(ids):
+                raise HTTPException(409, "Один из серверов отсутствует в источнике. Обновите список и повторите.")
+            batches: dict[tuple[str, ...], list[tuple[Any, ...]]] = {}
             for item in data.servers:
-                exists = await conn.fetchval("SELECT EXISTS(SELECT 1 FROM servers WHERE id=$1 AND present_upstream=TRUE)", item.server_id)
-                if not exists:
-                    raise HTTPException(409, "Один из серверов отсутствует в источнике. Обновите список и повторите.")
-                await conn.execute("""INSERT INTO user_servers(user_id,server_id,hidden,custom_name) VALUES($1,$2,$3,$4)
-                    ON CONFLICT(user_id,server_id) DO UPDATE SET hidden=EXCLUDED.hidden,custom_name=EXCLUDED.custom_name""",
-                    user_id, item.server_id, item.hidden, item.custom_name)
-    return {"ok": True, "updated": len(data.servers), "drive_sync": await state.request_drive_sync([user_id])}
+                columns = tuple(field for field in ("hidden", "custom_name")
+                                if field in item.model_fields_set)
+                if not columns:
+                    raise HTTPException(422, "Для каждого сервера укажи hidden или custom_name")
+                batches.setdefault(columns, []).append(
+                    (user_id, item.server_id, *(getattr(item, column) for column in columns)))
+            for columns, values in batches.items():
+                insert_columns = ",".join(("user_id", "server_id", *columns))
+                placeholders = ",".join(f"${index}" for index in range(1, len(columns) + 3))
+                updates = ",".join(f"{column}=EXCLUDED.{column}" for column in columns)
+                await conn.executemany(
+                    f"INSERT INTO user_servers({insert_columns}) VALUES({placeholders}) "
+                    f"ON CONFLICT(user_id,server_id) DO UPDATE SET {updates}", values)
+    return {"ok": True, "updated": len(data.servers), "drive_sync": await _maybe_drive_sync(request, [user_id])}
 
 
 @router.get("/api/admin/users/{user_id}/servers")
 async def user_servers_list(user_id: int, request: Request):
     _auth(request)
-    body, _, stale = await state.fetch_upstream()
-    if stale:
-        raise HTTPException(503, "Не удалось обновить список серверов из апстрима. Повторите позже.")
     pool = await state.db()
     async with pool.acquire() as conn:
         if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM users WHERE id=$1)", user_id):
             raise HTTPException(404, "Пользователь не найден")
-        await _sync_servers(conn, body, primary_body=state.upstream_body, sas_body=state.sas_body)
         order_prefix = "CASE WHEN s.source='sas' THEN 1 ELSE 0 END,"
         rows = await conn.fetch(f"""SELECT s.id,s.original_name,s.custom_name AS global_name,s.hidden AS global_hidden,
             s.source,s.sort_order,s.present_upstream,us.hidden AS user_hidden,us.custom_name AS user_name
@@ -4302,7 +4397,7 @@ async def settings_put(data: SettingsBody, request: Request):
         async with conn.transaction():
             for key, value in values.items():
                 await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2::jsonb) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", key, json.dumps(value, ensure_ascii=False))
-    drive_sync = await state.request_drive_sync() if set(values) - {
+    drive_sync = await _maybe_drive_sync(request) if set(values) - {
         "default_traffic_limit_bytes", "hide_traffic_for_new_users", "include_sas_for_new_users",
         "device_limit_for_new_users"
     } else None
