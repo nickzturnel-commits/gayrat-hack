@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import os
 import re
@@ -946,10 +947,41 @@ def install(app: FastAPI, panel) -> bool:
         json_response=True,
         transport_security=security,
     )
-    app.mount(base_path, child_app, name="mcp-agent")
+    async def gated_mcp_app(scope, receive, send):
+        if scope.get("type") != "http":
+            await child_app(scope, receive, send)
+            return
+        context = panel._test_environment.set(False)
+        try:
+            pool = await panel.state.db()
+            if pool is None:
+                enabled = None
+            else:
+                async with pool.acquire() as conn:
+                    enabled = await panel._mcp_enabled_from_connection(conn)
+        except Exception as exc:
+            log.warning("MCP access state could not be read (%s)", type(exc).__name__)
+            enabled = None
+        finally:
+            panel._test_environment.reset(context)
+
+        if enabled is not True:
+            message = ("MCP сервер отключен администратором" if enabled is False
+                       else "Не удалось проверить состояние MCP; запрос отклонён")
+            body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
+            await send({"type": "http.response.start", "status": 503, "headers": [
+                (b"content-type", b"application/json; charset=utf-8"),
+                (b"cache-control", b"no-store"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        await child_app(scope, receive, send)
+
+    app.mount(base_path, gated_mcp_app, name="mcp-agent")
     mount_index = next(index for index, route in enumerate(app.router.routes)
                        if isinstance(route, Mount) and route.path == base_path)
-    app.router.routes.insert(mount_index, _ExactPathASGIRoute(base_path, child_app))
+    app.router.routes.insert(mount_index, _ExactPathASGIRoute(base_path, gated_mcp_app))
 
     previous_lifespan = app.router.lifespan_context
 

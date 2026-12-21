@@ -31,7 +31,7 @@ import yaml
 from fastapi import APIRouter, BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from qrcode.image.svg import SvgPathImage
 from starlette.middleware.base import BaseHTTPMiddleware
 import happ_limit
@@ -1244,6 +1244,7 @@ class PanelState:
         self.catalog_refresh_locks = {"main": asyncio.Lock(), "test": asyncio.Lock()}
         self.catalog_refreshed_at = {"main": 0.0, "test": 0.0}
         self.login_fails: dict[str, tuple[int, float]] = {}
+        self.mcp_pin_fails: dict[str, tuple[int, float]] = {}
         self.happ_tasks: set[asyncio.Task] = set()
         self._main_drive_sync_task: asyncio.Task | None = None
         self._main_drive_sync_targets: set[int] = set()
@@ -1856,6 +1857,11 @@ class UserServerBatchBody(BaseModel):
 
 class SettingsBody(BaseModel):
     values: dict
+
+
+class McpToggleBody(BaseModel):
+    enabled: StrictBool
+    pin: StrictStr = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
 
 
 def _expiry_utc(value: datetime | None) -> datetime | None:
@@ -4301,6 +4307,26 @@ async def user_servers_list(user_id: int, request: Request):
     return {"servers": [_serialize(row) for row in rows]}
 
 
+def _mcp_endpoint_configured() -> bool:
+    return bool(os.getenv("MCP_HASH", "").strip() or os.getenv("mcp_hash", "").strip())
+
+
+def _mcp_pin_configured() -> bool:
+    return bool(re.fullmatch(r"[0-9]{8}", os.getenv("password_mcp", "").strip()))
+
+
+async def _mcp_enabled_from_connection(conn) -> bool | None:
+    value = await conn.fetchval("SELECT value FROM app_state WHERE key='mcp_enabled'")
+    if value is None:
+        return True
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, json.JSONDecodeError):
+            return None
+    return value if isinstance(value, bool) else None
+
+
 @router.get("/api/admin/settings")
 async def settings_get(request: Request):
     _auth(request)
@@ -4324,6 +4350,7 @@ async def settings_get(request: Request):
                             if not is_excluded_sas_server(uri)]
             except (ValueError, UnicodeDecodeError):
                 sas_uris = []
+        mcp_enabled = await _mcp_enabled_from_connection(conn) if not test_mode else False
         return {"settings": await _settings(conn),
             "device_limit_bounds": {"min": happ_limit.MIN_LIMIT, "max": happ_limit.MAX_LIMIT},
             "happ": {"configured": happ_limit.is_configured(os.getenv("HAPP_PROVIDER_CODE"), os.getenv("HAPP_AUTH_KEY")),
@@ -4334,7 +4361,48 @@ async def settings_get(request: Request):
             "server_count": len(sas_uris),
             "last_success_at": state.sas_success_at,
             "warning": state.sas_warning,
-        }}
+        },
+            "mcp": {
+                "configured": _mcp_endpoint_configured() if not test_mode else False,
+                "enabled": bool(mcp_enabled),
+                "state_readable": mcp_enabled is not None,
+                "pin_configured": _mcp_pin_configured() if not test_mode else False,
+            }}
+
+
+@router.post("/api/admin/mcp/toggle")
+async def mcp_toggle(data: McpToggleBody, request: Request):
+    _auth(request, csrf=True)
+    if _test_environment.get():
+        raise HTTPException(404, "MCP-управление доступно только в основной панели")
+    if not _mcp_endpoint_configured():
+        raise HTTPException(503, "MCP endpoint не настроен: добавьте MCP_HASH в окружение сервиса")
+
+    expected_pin = os.getenv("password_mcp", "").strip()
+    if not re.fullmatch(r"[0-9]{8}", expected_pin):
+        raise HTTPException(503, "Задайте password_mcp как PIN ровно из 8 цифр в окружении сервиса")
+
+    ip = request.client.host if request.client else "unknown"
+    attempts, blocked_until = state.mcp_pin_fails.get(ip, (0, 0.0))
+    now = time.monotonic()
+    if blocked_until > now:
+        raise HTTPException(429, "Слишком много неверных PIN-кодов. Подожди несколько минут и попробуй снова.")
+    if not hmac.compare_digest(data.pin, expected_pin):
+        attempts += 1
+        delay = 300 if attempts >= 5 else 0
+        state.mcp_pin_fails[ip] = (attempts, now + delay)
+        raise HTTPException(403, "Неверный PIN-код")
+    state.mcp_pin_fails.pop(ip, None)
+
+    pool = await state.db()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            current = await _mcp_enabled_from_connection(conn)
+            if current is None:
+                raise HTTPException(503, "Не удалось прочитать текущее состояние MCP")
+            await conn.execute("""INSERT INTO app_state(key,value) VALUES('mcp_enabled',$1::jsonb)
+                ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value""", json.dumps(data.enabled))
+    return {"ok": True, "enabled": data.enabled, "changed": current != data.enabled}
 
 
 @router.put("/api/admin/settings")

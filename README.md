@@ -30,6 +30,7 @@ Create or update the Render Web Service from `render.yaml`. Set these environmen
 | `HAPP_AUTH_KEY` | Yes for limited links | Happ provider authorization key (32 supported characters); keep it only in Render secrets |
 | `HAPP_PROVIDER_ID` | Optional | Eight-character provider ID included in generated profile metadata when valid |
 | `mcp_hash` | Optional | 64-character hexadecimal secret that enables the MCP admin endpoint; keep it only in Render secrets |
+| `password_mcp` | Required to manage MCP from the panel | Eight-digit numeric PIN required for each MCP enable or disable action; keep it only in Render secrets |
 
 `ADMIN_PASSWORD_HASH`, when set, takes precedence over `ADMIN_PASSWORD`. Supported encodings are `pbkdf2_sha256$salt$urlsafe_base64_digest` (310,000 PBKDF2-SHA256 rounds) and `scrypt$salt$urlsafe_base64_digest` (`n=16384, r=8, p=1`). Keep the hash string in Render secrets just like a password. Use a random `SESSION_SECRET` of at least 32 characters. If the admin credentials or `SESSION_SECRET` are missing or invalid, panel API access is disabled. If `SYNC_KEY` is missing, Apps Script endpoints are disabled. The relay itself remains available if the database cannot connect.
 
@@ -112,6 +113,8 @@ The project has no dependency on an Apps Script trigger recreation: the existing
 ## MCP for AI agents
 
 Set `mcp_hash` in Render to a private 64-character hexadecimal value. The MCP endpoint is `https://zeva-online.onrender.com/mcp/agent/<mcp_hash>` and uses Streamable HTTP. If the variable is empty, the endpoint is not mounted. The secret in the URL grants administrative access; keep it out of source control, screenshots, and shared logs. Access logs redact this path segment.
+
+To control the endpoint from **Settings → Управление MCP**, set `password_mcp` in Render to an eight-digit numeric PIN. Each enable or disable action asks for this PIN. The state is stored in PostgreSQL and checked on every MCP HTTP request, so disabling access takes effect without a redeploy; blocked calls receive HTTP 503 with `MCP сервер отключен администратором`. The endpoint must have been configured with `mcp_hash` when the service started. If the PIN is missing or malformed, the panel shows that configuration issue and disables the toggle.
 
 The MCP server operates the primary `/admin` environment only. It supports paginated and searchable subscriptions and server catalog queries, including selecting only the returned server fields, per-user visible-server sets, named non-working placeholder servers, server bulk rename/show/hide/order actions, provider refresh/cache rebuild, settings and explicit Drive sync. Server list reads query the stored catalog directly and do not fetch providers. Most mutation tools accept `sync_drive=false` by default; set it to `true` for that action or call `sync_drive_now` after batching edits. Errors are returned with the tool name, exception category and a sanitized detail where available. Happ-managed 1–99 device limits can be managed only in the admin panel, not through MCP; MCP-created subscriptions do not inherit the panel's optional Happ limit default. Existing admin API validation and Apps Script delivery are reused. Mutating tools require `confirm=true`. The test schema and `/test` panel are not exposed through MCP.
 
