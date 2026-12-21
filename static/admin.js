@@ -155,7 +155,11 @@
     if (button) setPage(button.dataset.page);
   });
   $('#closeModal').addEventListener('click', () => $('#modal').close());
-  $('#modal').addEventListener('close', releaseQrObjectUrl);
+  $('#modal').addEventListener('close', () => {
+    releaseQrObjectUrl();
+    const pin = $('#mcpPin');
+    if (pin) pin.value = '';
+  });
   $('#modal').addEventListener('click', event => {
     if (event.target === $('#modal')) $('#modal').close();
   });
@@ -1195,10 +1199,11 @@
   }
 
   async function settings(root) {
-    const data = await api('/api/admin/settings');
+    const data = await api('/api/admin/settings?cached=1');
     const settings = data.settings || {};
     const sas = data.sas || {};
     const happ = data.happ || {};
+    const mcp = data.mcp || {};
     let currentProfileFormat = settings.profile_format === 'json' ? 'json' : 'url';
     deviceLimitBounds = data.device_limit_bounds || deviceLimitBounds;
     const deviceMin = Number(deviceLimitBounds?.min);
@@ -1209,6 +1214,20 @@
         <div class="field-pair"><label>Ссылка поддержки<input name="support_url" value="${esc(settings.support_url)}"></label><label>Страница профиля<input name="web_page_url" value="${esc(settings.web_page_url)}"></label></div>
         <div class="field-pair"><label>Интервал обновления (часы)<input name="update_interval" type="number" min="1" max="168" value="${settings.update_interval}"></label><label>Часовой пояс<input name="timezone" value="${esc(settings.timezone)}"></label></div>
       </div>
+      ${!testMode ? `<div class="form-section mcp-settings-section"><p class="eyebrow">ДОСТУП К ИНСТРУМЕНТАМ</p><h2>Управление MCP</h2>
+        <article class="mcp-control-card surface-card">
+          <div class="mcp-control-main">
+            <div class="mcp-control-copy">
+              <span class="mcp-state-line"><i class="mcp-state-dot ${mcp.enabled && mcp.configured ? 'is-enabled' : mcp.configured ? 'is-disabled' : 'is-unavailable'}"></i><span class="badge ${mcp.enabled && mcp.configured ? 'badge-good' : mcp.configured ? 'badge-warn' : 'badge-muted'}">${mcp.configured ? mcp.enabled ? 'Включён' : 'Выключен' : 'Не настроен'}</span></span>
+              <h3>MCP-сервер</h3>
+              <p>${!mcp.configured ? 'Задайте MCP_HASH в окружении сервиса, чтобы подключить endpoint.' : !mcp.pin_configured ? 'Для управления задайте password_mcp как PIN ровно из 8 цифр.' : !mcp.state_readable ? 'Не удалось прочитать состояние из базы данных. Переключение недоступно.' : mcp.enabled ? 'Подключённые модели могут вызывать MCP-инструменты.' : 'Запросы MCP сейчас блокируются. Включение вступит в силу сразу.'}</p>
+            </div>
+            <button id="toggleMcp" class="button ${mcp.enabled ? 'button-danger' : 'button-primary'}" type="button" ${!mcp.configured || !mcp.pin_configured || !mcp.state_readable ? 'disabled' : ''}>${mcp.enabled ? 'Отключить MCP' : 'Включить MCP'}</button>
+          </div>
+          <div class="mcp-control-meta"><span>PIN-код</span><strong class="${mcp.pin_configured ? 'tone-good' : 'tone-warn'}">${mcp.pin_configured ? 'Настроен в окружении' : 'Не настроен'}</strong></div>
+          <small class="mcp-control-note">Для каждого включения и отключения потребуется PIN. Сам код в панели не показывается.</small>
+        </article>
+      </div>` : ''}
       <div class="form-section"><p class="eyebrow">ФОРМАТ DRIVE</p><h2>Что получает Happ</h2>
         <label class="switch-row"><input id="profileFormatToggle" type="checkbox" ${currentProfileFormat === 'json' ? 'checked' : ''}><span class="switch"></span><span><b>Отдавать Xray JSON</b><small>Выключено — список ссылок. Включено — Xray JSON напрямую из основного источника и SAS.</small></span></label>
         <span class="field-hint">Перед записью JSON проверяется. Если в нём есть meta.serverDescription, значение будет заменено на SecureX.</span>
@@ -1240,6 +1259,56 @@
       </div>
       <div class="form-actions"><button class="button button-primary" type="submit">Сохранить настройки</button></div>
     </form>`;
+    const toggleMcp = $('#toggleMcp');
+    if (toggleMcp) toggleMcp.addEventListener('click', () => {
+      const nextEnabled = !mcp.enabled;
+      openModal(nextEnabled ? 'Включить MCP' : 'Отключить MCP', `<form id="mcpToggleForm" class="mcp-pin-dialog" novalidate>
+        <div class="mcp-pin-intro"><span class="mcp-pin-symbol" aria-hidden="true">${svg('settings')}</span><div><h3>${nextEnabled ? 'Открыть доступ к MCP?' : 'Отключить MCP?'}</h3><p>${nextEnabled ? 'После подтверждения подключённые модели снова смогут вызывать инструменты.' : 'После подтверждения новые MCP-запросы сразу будут отклоняться.'}</p></div></div>
+        <label for="mcpPin">PIN администратора<input id="mcpPin" name="pin" class="mcp-pin-entry" type="password" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="one-time-code" enterkeyhint="done" required aria-describedby="mcpPinHint"></label>
+        <small id="mcpPinHint" class="mcp-pin-hint">Введите 8 цифр из переменной <code>password_mcp</code>.</small>
+        <p id="mcpPinError" class="mcp-pin-error" role="alert" hidden></p>
+        <div class="mcp-pin-actions"><button class="button button-secondary" type="button" id="cancelMcpToggle">Отмена</button><button id="confirmMcpToggle" class="button ${nextEnabled ? 'button-primary' : 'button-danger'}" type="submit">${nextEnabled ? 'Включить MCP' : 'Отключить MCP'}</button></div>
+      </form>`);
+      const form = $('#mcpToggleForm');
+      const pin = $('#mcpPin');
+      const error = $('#mcpPinError');
+      const submit = $('#confirmMcpToggle');
+      $('#cancelMcpToggle').addEventListener('click', () => $('#modal').close());
+      pin.addEventListener('input', () => {
+        pin.value = pin.value.replace(/[^0-9]/g, '').slice(0, 8);
+        error.hidden = true;
+      });
+      requestAnimationFrame(() => pin.focus({ preventScroll: true }));
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (form.dataset.busy === '1') return;
+        if (!/^[0-9]{8}$/.test(pin.value)) {
+          error.textContent = 'PIN должен состоять ровно из 8 цифр.';
+          error.hidden = false;
+          pin.focus();
+          return;
+        }
+        form.dataset.busy = '1';
+        submit.disabled = true;
+        submit.innerHTML = `<span class="spinner"></span><span>${nextEnabled ? 'Включаю MCP…' : 'Отключаю MCP…'}</span>`;
+        try {
+          const result = await api('/api/admin/mcp/toggle', {
+            method: 'POST', body: { enabled: nextEnabled, pin: pin.value }
+          });
+          $('#modal').close();
+          toast(result.enabled ? 'MCP включён' : 'MCP отключён');
+          await settings(root);
+        } catch (failure) {
+          error.textContent = failure.message;
+          error.hidden = false;
+          pin.value = '';
+          pin.focus();
+          submit.disabled = false;
+          submit.textContent = nextEnabled ? 'Включить MCP' : 'Отключить MCP';
+          form.dataset.busy = '0';
+        }
+      });
+    });
     const formatToggle = $('#profileFormatToggle');
     const formatAction = $('#profileFormatAction');
     const formatButton = $('#applyProfileFormat');

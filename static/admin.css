@@ -484,3 +484,41 @@ html:has(dialog[open]),body:has(dialog[open]){overflow:hidden;overscroll-behavio
   .server-card-head .user-main{flex-basis:calc(100% - 55px)}
   .modal-shell[open]{position:fixed;inset:9px;margin:auto;max-height:calc(100dvh - 18px);overscroll-behavior:contain}
 }
+
+/* MCP access control */
+.mcp-settings-section{margin-top:18px}
+.mcp-control-card{display:grid;gap:14px;padding:17px;border-radius:9px;box-shadow:none}
+.mcp-control-main{display:flex;align-items:center;justify-content:space-between;gap:20px}
+.mcp-control-copy{min-width:0;display:grid;gap:7px}
+.mcp-control-copy h3{margin:1px 0 0;font-size:15px;letter-spacing:-.025em}
+.mcp-control-copy p{max-width:620px;margin:0;color:var(--muted);font-size:11px;line-height:1.6}
+.mcp-state-line{display:inline-flex;align-items:center;gap:8px}
+.mcp-state-dot{width:8px;height:8px;border-radius:50%;background:var(--faint)}
+.mcp-state-dot.is-enabled{background:var(--green);box-shadow:0 0 10px #a8e0bf55}
+.mcp-state-dot.is-disabled{background:var(--amber);box-shadow:0 0 10px #edbd7240}
+.mcp-state-dot.is-unavailable{background:var(--red)}
+.mcp-control-main>.button{flex:0 0 auto;min-width:150px;min-height:42px;justify-content:center}
+.mcp-control-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:11px;border-top:1px solid var(--line);color:var(--muted);font-size:11px}
+.mcp-control-meta strong{font-size:11px}
+.mcp-control-note{color:var(--faint);font-size:10px;line-height:1.55}
+.mcp-pin-dialog{display:grid;gap:14px;padding:19px}
+.mcp-pin-intro{display:grid;grid-template-columns:42px minmax(0,1fr);align-items:start;gap:12px}
+.mcp-pin-symbol{display:grid;width:40px;height:40px;place-items:center;border:1px solid var(--line-hi);border-radius:8px;background:#17231c;color:var(--green)}
+.mcp-pin-symbol .icon-svg{width:19px;height:19px}
+.mcp-pin-intro h3{margin:1px 0 5px;font-size:16px;letter-spacing:-.03em}
+.mcp-pin-intro p{margin:0;color:var(--muted);font-size:11px;line-height:1.6}
+.mcp-pin-dialog label{gap:7px}
+.mcp-pin-entry{min-height:58px;text-align:center;font-family:"DM Mono",monospace;font-size:27px;font-variant-numeric:tabular-nums;letter-spacing:.42em;text-indent:.42em}
+.mcp-pin-hint{color:var(--faint);font-size:10px;line-height:1.5}
+.mcp-pin-hint code{color:var(--muted);font:10px "DM Mono",monospace}
+.mcp-pin-error{margin:0;padding:9px 11px;border:1px solid #704944;border-radius:6px;background:#291b19;color:var(--red);font-size:11px;line-height:1.45}
+.mcp-pin-error[hidden]{display:none}
+.mcp-pin-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:3px}
+.mcp-pin-actions .button{min-height:43px;justify-content:center}
+@media(max-width:760px){
+  .mcp-control-card{padding:14px}
+  .mcp-control-main{align-items:stretch;flex-direction:column;gap:14px}
+  .mcp-control-main>.button{width:100%}
+  .mcp-pin-dialog{gap:13px;padding:15px}
+  .mcp-pin-entry{min-height:56px;font-size:25px}
+}
