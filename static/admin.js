@@ -5,11 +5,21 @@
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const testMode = window.location.pathname === '/test' || window.location.pathname.startsWith('/test/');
   const panelUrl = path => testMode ? `/test${path}` : path;
+  const routePrefix = testMode ? '/test' : '/admin';
+  const layoutMatch = window.location.pathname.match(testMode
+    ? /^\/test\/(desktop|mobile)(?:\/([^/]+))?$/
+    : /^\/admin\/(desktop|mobile)(?:\/([^/]+))?$/);
+  const layout = layoutMatch?.[1] || (document.body.classList.contains('mobile-ui') ? 'mobile' : 'desktop');
+  const layoutBase = `${routePrefix}/${layout}`;
+  const slugToPage = { dashboard: 'dashboard', subscriptions: 'users', users: 'users', 'id-search': 'id-search', activation: 'activation', servers: 'servers', settings: 'settings', login: 'login' };
+  const pageToSlug = { dashboard: 'dashboard', users: 'subscriptions', 'id-search': 'id-search', activation: 'activation', servers: 'servers', settings: 'settings', login: 'login' };
+  const initialSlug = layoutMatch?.[2] || document.body.dataset.initialPage || 'dashboard';
+  let page = slugToPage[initialSlug] || 'dashboard';
   const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[char]);
   let csrf = '';
-  let page = 'dashboard';
+  let authenticated = false;
   let toastTimer;
   let activeQrObjectUrl = '';
   let deviceStatusPollTimer = null;
@@ -27,7 +37,7 @@
     banner.setAttribute('role', 'status');
     document.body.prepend(banner);
   }
-  $$('[data-home-link]').forEach(link => { link.href = testMode ? '/test' : '/admin'; });
+  $$('[data-home-link]').forEach(link => { link.href = pageUrl('dashboard'); });
 
   function toast(message) {
     const node = $('#toast');
@@ -90,15 +100,11 @@
     return `<button type="button" class="icon-button" aria-label="${esc(label)}" title="${esc(label)}" ${attrs}>${svg(name)}</button>`;
   }
 
-  function setPage(next) {
-    if (next !== 'users') {
-      clearTimeout(deviceStatusPollTimer);
-      deviceStatusPollTimer = null;
-      deviceStatusPollRounds = 0;
-    } else if (page !== 'users') {
-      deviceStatusPollRounds = 0;
-    }
-    page = next;
+  function pageUrl(next) {
+    return `${layoutBase}/${pageToSlug[next] || 'dashboard'}`;
+  }
+
+  function updateActiveNavigation() {
     const navButtons = $$('#nav [data-page]').filter(button => !button.classList.contains('hidden'));
     navButtons.forEach((button, index) => {
       const active = button.dataset.page === page;
@@ -107,6 +113,29 @@
       else button.removeAttribute('aria-current');
       if (active) $('#nav').dataset.activeIndex = String(index);
     });
+  }
+
+  function setPage(next, replaceHistory = false) {
+    if (testMode && next === 'id-search') next = 'dashboard';
+    const targetUrl = pageUrl(next);
+    if (window.location.pathname !== targetUrl) {
+      const changeHistory = replaceHistory ? 'replaceState' : 'pushState';
+      window.history[changeHistory]({ panelPage: next }, '', targetUrl);
+    }
+    if (next === 'login') {
+      page = 'login';
+      showLogin();
+      return;
+    }
+    if (next !== 'users') {
+      clearTimeout(deviceStatusPollTimer);
+      deviceStatusPollTimer = null;
+      deviceStatusPollRounds = 0;
+    } else if (page !== 'users') {
+      deviceStatusPollRounds = 0;
+    }
+    page = next;
+    updateActiveNavigation();
     render();
   }
 
@@ -117,9 +146,11 @@
   }
 
   function showApp() {
+    authenticated = true;
     $('#loginView').classList.add('hidden');
     $('#appView').classList.remove('hidden');
     $('#logout').classList.remove('hidden');
+    updateActiveNavigation();
     render();
   }
 
@@ -137,6 +168,13 @@
       }});
       csrf = result.csrf_token;
       form.reset();
+      const requested = new URLSearchParams(window.location.search).get('next');
+      if (page === 'login') {
+        const target = slugToPage[requested] && slugToPage[requested] !== 'login'
+          ? slugToPage[requested] : 'dashboard';
+        page = testMode && target === 'id-search' ? 'dashboard' : target;
+        window.history.replaceState({ panelPage: page }, '', pageUrl(page));
+      }
       showApp();
     } catch (failure) {
       error.textContent = failure.message;
@@ -147,7 +185,8 @@
   $('#logout').addEventListener('click', async () => {
     try { await api('/api/admin/auth/logout', { method: 'POST', body: {} }); } catch { /* session may have expired */ }
     csrf = '';
-    showLogin();
+    authenticated = false;
+    setPage('login');
   });
 
   $('#nav').addEventListener('click', event => {
@@ -1387,8 +1426,50 @@
     try {
       const result = await api('/api/admin/auth/me');
       csrf = result.csrf_token;
+      authenticated = true;
+      if (page === 'login') {
+        const requested = new URLSearchParams(window.location.search).get('next');
+        const target = slugToPage[requested] && slugToPage[requested] !== 'login'
+          ? slugToPage[requested] : 'dashboard';
+        page = testMode && target === 'id-search' ? 'dashboard' : target;
+        window.history.replaceState({ panelPage: page }, '', pageUrl(page));
+      } else if (window.location.pathname === layoutBase) {
+        window.history.replaceState({ panelPage: page }, '', pageUrl(page));
+      }
       showApp();
-    } catch { showLogin(); }
+    } catch {
+      authenticated = false;
+      if (page !== 'login') {
+        const requested = pageToSlug[page] || 'dashboard';
+        window.location.replace(`${pageUrl('login')}?next=${encodeURIComponent(requested)}`);
+        return;
+      }
+      showLogin();
+    }
   }
+
+  window.addEventListener('popstate', () => {
+    const route = window.location.pathname.startsWith(`${layoutBase}/`)
+      ? window.location.pathname.slice(layoutBase.length + 1) : 'dashboard';
+    const next = slugToPage[route] || 'dashboard';
+    if (next === 'login') {
+      if (authenticated) {
+        page = 'dashboard';
+        window.history.replaceState({ panelPage: page }, '', pageUrl(page));
+        showApp();
+      } else {
+        page = 'login';
+        showLogin();
+      }
+      return;
+    }
+    if (!authenticated) {
+      window.location.replace(`${pageUrl('login')}?next=${encodeURIComponent(pageToSlug[next] || 'dashboard')}`);
+      return;
+    }
+    page = testMode && next === 'id-search' ? 'dashboard' : next;
+    updateActiveNavigation();
+    render();
+  });
   init();
 })();

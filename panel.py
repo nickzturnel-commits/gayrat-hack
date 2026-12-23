@@ -3145,8 +3145,8 @@ async def admin_page():
 <meta name=\"color-scheme\" content=\"dark\"><meta name=\"theme-color\" content=\"#0c1110\"><link rel=\"icon\" href=\"/static/favicon.ico?v=20261119-1\" sizes=\"any\"><title>Secure X — панель</title></head>
 <body style=\"margin:0;background:#0c1110;color:#e8efea;font:15px 'Segoe UI',system-ui;display:grid;min-height:100dvh;place-items:center\">
 <p>Открываем панель…</p><script>(()=>{const mobile=matchMedia('(max-width: 760px), (pointer: coarse)').matches;
-location.replace('/admin/'+(mobile?'mobile':'desktop')+location.search+location.hash)})()</script>
-<noscript><p><a href=\"/admin/mobile\">Телефон</a> · <a href=\"/admin/desktop\">Компьютер</a></p></noscript>
+location.replace('/admin/'+(mobile?'mobile':'desktop')+'/dashboard'+location.search+location.hash)})()</script>
+<noscript><p><a href=\"/admin/mobile/dashboard\">Телефон</a> · <a href=\"/admin/desktop/dashboard\">Компьютер</a></p></noscript>
 </body></html>""")
 
 
@@ -3156,8 +3156,8 @@ async def test_page():
 <meta name=\"color-scheme\" content=\"dark\"><meta name=\"theme-color\" content=\"#0c1110\"><link rel=\"icon\" href=\"/static/favicon.ico?v=20261119-1\" sizes=\"any\"><title>Secure X — ТЕСТ</title></head>
 <body style=\"margin:0;background:#0c1110;color:#e8efea;font:15px 'Segoe UI',system-ui;display:grid;min-height:100dvh;place-items:center\">
 <p>Открываем тестовую панель…</p><script>(()=>{const mobile=matchMedia('(max-width: 760px), (pointer: coarse)').matches;
-location.replace('/test/'+(mobile?'mobile':'desktop')+location.search+location.hash)})()</script>
-<noscript><p><a href=\"/test/mobile\">Телефон</a> · <a href=\"/test/desktop\">Компьютер</a></p></noscript>
+location.replace('/test/'+(mobile?'mobile':'desktop')+'/dashboard'+location.search+location.hash)})()</script>
+<noscript><p><a href=\"/test/mobile/dashboard\">Телефон</a> · <a href=\"/test/desktop/dashboard\">Компьютер</a></p></noscript>
 </body></html>""")
 
 
@@ -3181,6 +3181,27 @@ async def admin_desktop_page():
 async def admin_mobile_page():
     return FileResponse(os.path.join(os.path.dirname(__file__), "static", "admin_mobile.html"),
                         headers={"Cache-Control": "no-store"})
+
+
+ADMIN_PAGE_FILES = frozenset({"dashboard", "subscriptions", "id-search", "activation", "servers", "settings", "login"})
+
+
+async def admin_view_page(layout: str, view: str):
+    if layout not in {"desktop", "mobile"} or view not in ADMIN_PAGE_FILES:
+        raise HTTPException(404, "Раздел панели не найден")
+    if _test_environment.get() and view == "id-search":
+        raise HTTPException(404, "Раздел недоступен в тестовой панели")
+    path = os.path.join(os.path.dirname(__file__), "static", "admin_pages", layout, f"{view}.html")
+    if not os.path.isfile(path):
+        raise HTTPException(404, "Файл раздела панели не найден")
+    return FileResponse(path, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/admin/{layout}/{view}", response_class=HTMLResponse, include_in_schema=False)
+async def admin_view_route(layout: str, view: str):
+    if _test_environment.get():
+        raise HTTPException(404, "Раздел панели не найден")
+    return await admin_view_page(layout, view)
 
 
 @router.post("/api/admin/auth/login")
@@ -5357,6 +5378,8 @@ def install(app: FastAPI):
     app.add_api_route("/test", test_page, methods=["GET"], response_class=HTMLResponse, include_in_schema=False)
     app.add_api_route("/test/desktop", test_desktop_page, methods=["GET"], response_class=HTMLResponse, include_in_schema=False)
     app.add_api_route("/test/mobile", test_mobile_page, methods=["GET"], response_class=HTMLResponse, include_in_schema=False)
+    app.add_api_route("/test/{layout}/{view}", admin_view_page, methods=["GET"],
+                      response_class=HTMLResponse, include_in_schema=False)
     previous_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
