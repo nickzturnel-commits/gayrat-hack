@@ -2043,6 +2043,18 @@ class McpToggleBody(BaseModel):
     pin: StrictStr = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
 
 
+class MaintenanceModeBody(BaseModel):
+    enabled: StrictBool
+    exempt_user_ids: list[StrictInt] | None = Field(default=None, max_length=500)
+
+
+MAINTENANCE_STUB_NAMES = (
+    "Проводятся технические работы",
+    "Обычно занимает 40 мин",
+    "В скором времени всё будет работать",
+)
+
+
 def _expiry_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
@@ -2069,6 +2081,41 @@ async def _settings(conn) -> dict:
             except Exception: pass
         values[row["key"]] = v
     return values
+
+
+async def _maintenance_mode(conn) -> dict:
+    value = await conn.fetchval("SELECT value FROM app_state WHERE key='maintenance_mode'")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            value = None
+    if not isinstance(value, dict):
+        return {"enabled": False, "exempt_user_ids": []}
+    user_ids = value.get("exempt_user_ids")
+    if not isinstance(user_ids, list):
+        user_ids = []
+    normalized_ids = sorted({item for item in user_ids
+                             if isinstance(item, int) and not isinstance(item, bool) and item > 0})
+    return {"enabled": value.get("enabled") is True, "exempt_user_ids": normalized_ids}
+
+
+def _subscription_is_active(user, now: datetime | None = None) -> bool:
+    now = now or datetime.now(timezone.utc)
+    expires_at = user.get("expires_at")
+    return (user.get("status") == "active" and bool(user.get("enabled", True))
+            and (expires_at is None or _expiry_utc(expires_at) > now))
+
+
+def _maintenance_blocks_user(user, maintenance_mode: dict | None) -> bool:
+    if _test_environment.get() or not isinstance(maintenance_mode, dict) or maintenance_mode.get("enabled") is not True:
+        return False
+    try:
+        user_id = int(user["id"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    exempt_ids = maintenance_mode.get("exempt_user_ids") or []
+    return _subscription_is_active(user) and user_id not in exempt_ids
 
 
 def _russian_day_word(value: int) -> str:
@@ -2757,7 +2804,8 @@ def _serialize_xray_document(document: dict) -> str:
     return serialized
 
 
-async def _build_manifest_json(conn, user, body: bytes, servers: list[dict]) -> str:
+async def _build_manifest_json(conn, user, body: bytes, servers: list[dict],
+                               maintenance_mode: dict | None = None) -> str:
     now = datetime.now(timezone.utc)
     expires_at = user.get("expires_at")
     expired = expires_at is not None and expires_at <= now
@@ -2769,6 +2817,16 @@ async def _build_manifest_json(conn, user, body: bytes, servers: list[dict]) -> 
 
     document = _parse_xray_json_body(body, "Объединённая подписка") if body else {"outbounds": []}
     _set_xray_server_description(document)
+
+    if _maintenance_blocks_user(user, maintenance_mode):
+        meta = copy.deepcopy(document.get("meta")) if isinstance(document.get("meta"), dict) else None
+        document = {"outbounds": [
+            _xray_placeholder_outbound(name, f"securex-maintenance-{index + 1}")
+            for index, name in enumerate(MAINTENANCE_STUB_NAMES)
+        ]}
+        if meta is not None:
+            document["meta"] = meta
+        return _serialize_xray_document(document)
 
     if active:
         public_id = await _ensure_public_id(conn, int(user["id"]))
@@ -2935,16 +2993,18 @@ async def _build_manifest_json(conn, user, body: bytes, servers: list[dict]) -> 
 
 async def build_manifest_content(conn, user, body: bytes, headers: dict, settings: dict,
                                  servers: list[dict] | None = None,
-                                 public_base_url: str | None = None) -> str:
+                                 public_base_url: str | None = None,
+                                 maintenance_mode: dict | None = None) -> str:
     if settings.get("profile_format", "url") == "json":
         if servers is None:
             servers = await _sync_servers(conn, body)
-        return await _build_manifest_json(conn, user, body, servers)
+        return await _build_manifest_json(conn, user, body, servers, maintenance_mode)
     if servers is None:
         servers = await _sync_servers(conn, body)
     now = datetime.now(timezone.utc)
     expired = user["expires_at"] is not None and user["expires_at"] <= now
     active = bool(user["enabled"]) and not expired and user["status"] == "active"
+    maintenance_active = _maintenance_blocks_user(user, maintenance_mode)
     if not active:
         announcement = "⛔ Время подписки закончилось, обратитесь в поддержку" if expired else "⛔ Подписка отключена, обратитесь в поддержку"
     else:
@@ -2954,6 +3014,8 @@ async def build_manifest_content(conn, user, body: bytes, headers: dict, setting
             announcement = "⛔ Подписка отключена, обратитесь в поддержку"
         else:
             announcement = _subscription_announcement(user["expires_at"], public_id, now)
+    if maintenance_active:
+        announcement = "Проводятся технические работы"
     # Give every generated Drive profile a distinct default name in Happ. The
     # underlying server credentials remain those from the shared upstream.
     title = user["title_override"] or f"{settings.get('title', 'Secure X')} · {user.get('name', user.get('slug', 'Пользователь'))}"
@@ -2961,6 +3023,8 @@ async def build_manifest_content(conn, user, body: bytes, headers: dict, setting
         title = f"Время подписки закончилось · {user.get('name', user.get('slug', 'Пользователь'))}"
     elif not user["enabled"] or user["status"] != "active":
         title = f"Подписка отключена · {user.get('name', user.get('slug', 'Пользователь'))}"
+    if maintenance_active:
+        title = f"Технические работы · {user.get('name', user.get('slug', 'Пользователь'))}"
     test_mode = _test_environment.get()
     if test_mode:
         title = "🧪 ТЕСТ · " + title
@@ -2986,6 +3050,12 @@ async def build_manifest_content(conn, user, body: bytes, headers: dict, setting
     web_url = str(settings.get("web_page_url", "")).strip()
     if web_url:
         lines.append("#profile-web-page-url: " + web_url)
+    if maintenance_active:
+        lines.extend(
+            "vless://00000000-0000-0000-0000-000000000000@127.0.0.1:1?type=tcp&encryption=none#"
+            + quote(name, safe="") for name in MAINTENANCE_STUB_NAMES
+        )
+        return "\n".join(lines) + "\n"
     if active:
         activation_state = None
         if test_mode:
@@ -3849,8 +3919,11 @@ async def users_preview(user_id: int, request: Request):
     body, headers, _ = await state.fetch_upstream(allow_sas_failure=not _user_needs_sas(user))
     async with pool.acquire() as conn:
         servers = await _sync_servers(conn, body, primary_body=state.upstream_body, sas_body=state.sas_body)
+        maintenance_mode = ({"enabled": False, "exempt_user_ids": []} if _test_environment.get()
+                            else await _maintenance_mode(conn))
         content = await build_manifest_content(conn, user, body, headers, settings, servers=servers,
-                                               public_base_url=str(request.base_url).rstrip("/"))
+                                               public_base_url=str(request.base_url).rstrip("/"),
+                                               maintenance_mode=maintenance_mode)
     return PlainTextResponse(content, headers={"Cache-Control": "no-store"})
 
 
@@ -4527,6 +4600,26 @@ async def _mcp_enabled_from_connection(conn) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+async def _maintenance_snapshot(conn) -> dict:
+    mode = await _maintenance_mode(conn)
+    rows = await conn.fetch("""SELECT id,name,status,enabled,expires_at FROM users
+        WHERE status='active' ORDER BY lower(name),id""")
+    available_ids = {int(row["id"]) for row in rows}
+    subscriptions = []
+    for row in rows:
+        expires_at = row["expires_at"]
+        subscriptions.append({
+            "id": int(row["id"]),
+            "name": row["name"],
+            "enabled": bool(row["enabled"]),
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "currently_active": _subscription_is_active(row),
+        })
+    return {**mode, "exempt_user_ids": [user_id for user_id in mode["exempt_user_ids"]
+                                        if user_id in available_ids],
+            "subscriptions": subscriptions}
+
+
 @router.get("/api/admin/settings")
 async def settings_get(request: Request):
     _auth(request)
@@ -4551,6 +4644,8 @@ async def settings_get(request: Request):
             except (ValueError, UnicodeDecodeError):
                 sas_uris = []
         mcp_enabled = await _mcp_enabled_from_connection(conn) if not test_mode else False
+        maintenance = (await _maintenance_snapshot(conn) if not test_mode else {
+            "enabled": False, "exempt_user_ids": [], "subscriptions": []})
         return {"settings": await _settings(conn),
             "device_limit_bounds": {"min": happ_limit.MIN_LIMIT, "max": happ_limit.MAX_LIMIT},
             "happ": {"configured": happ_limit.is_configured(os.getenv("HAPP_PROVIDER_CODE"), os.getenv("HAPP_AUTH_KEY")),
@@ -4567,7 +4662,55 @@ async def settings_get(request: Request):
                 "enabled": bool(mcp_enabled),
                 "state_readable": mcp_enabled is not None,
                 "pin_configured": _mcp_pin_configured() if not test_mode else False,
-            }}
+            },
+            "maintenance": maintenance}
+
+
+@router.get("/api/admin/maintenance")
+async def maintenance_get(request: Request):
+    _auth(request)
+    if _test_environment.get():
+        raise HTTPException(404, "Технические работы доступны только в основной панели")
+    pool = await state.db()
+    async with pool.acquire() as conn:
+        return await _maintenance_snapshot(conn)
+
+
+@router.put("/api/admin/maintenance")
+async def maintenance_put(data: MaintenanceModeBody, request: Request):
+    _auth(request, csrf=True)
+    if _test_environment.get():
+        raise HTTPException(404, "Технические работы доступны только в основной панели")
+    pool = await state.db()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            current = await _maintenance_mode(conn)
+            if data.exempt_user_ids is None and current["exempt_user_ids"]:
+                rows = await conn.fetch("SELECT id FROM users WHERE id=ANY($1::bigint[]) AND status='active'",
+                                        current["exempt_user_ids"])
+                ids = [int(row["id"]) for row in rows]
+            else:
+                ids = [] if data.exempt_user_ids is None else list(data.exempt_user_ids)
+            if any(user_id < 1 for user_id in ids):
+                raise HTTPException(422, "ID подписок должны быть положительными числами")
+            if len(ids) != len(set(ids)):
+                raise HTTPException(422, "В списке исключений есть повторяющиеся подписки")
+            ids = sorted(ids)
+            if ids:
+                rows = await conn.fetch("SELECT id FROM users WHERE id=ANY($1::bigint[]) AND status='active'", ids)
+                found = {int(row["id"]) for row in rows}
+                if found != set(ids):
+                    raise HTTPException(422, "Одна или несколько выбранных подписок не найдены или уже удаляются")
+            updated = {"enabled": data.enabled, "exempt_user_ids": ids}
+            changed = current != updated
+            if changed:
+                await conn.execute("""INSERT INTO app_state(key,value) VALUES('maintenance_mode',$1::jsonb)
+                    ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value""", json.dumps(updated))
+
+    drive_sync = (await state.request_drive_sync() if changed and (current["enabled"] or data.enabled)
+                  else {"ok": True, "skipped": True,
+                        "message": "Режим не менялся; синхронизация Drive не требовалась."})
+    return {"maintenance": updated, "changed": changed, "drive_sync": drive_sync}
 
 
 @router.post("/api/admin/mcp/toggle")
@@ -4716,6 +4859,8 @@ async def sync_manifest(request: Request):
     async with pool.acquire() as conn:
         await _release_expired_public_ids(conn)
         rows_before_fetch = await conn.fetch(query, selected_ids) if selected_ids else await conn.fetch(query)
+        maintenance_mode = ({"enabled": False, "exempt_user_ids": []} if _test_environment.get()
+                            else await _maintenance_mode(conn))
         await conn.execute("INSERT INTO app_state(key,value) VALUES('last_script_request',to_jsonb(now())) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
 
     # Revocation does not depend on the provider. In particular, a provider
@@ -4725,6 +4870,35 @@ async def sync_manifest(request: Request):
                      "enabled": user["enabled"], "drive_file_id": user["drive_file_id"],
                      "name": user["name"], "content": ""} for user in rows_before_fetch]
         log.info("Apps Script revocation manifest generated without upstream: users=%d", len(manifest))
+        return {"users": manifest, "generated_at": datetime.now(timezone.utc).isoformat()}
+
+    exempt_ids = set(maintenance_mode.get("exempt_user_ids", []))
+    has_active_exemption = any(
+        user["status"] != "pending_delete" and _subscription_is_active(user)
+        and int(user["id"]) in exempt_ids for user in rows_before_fetch
+    )
+    if maintenance_mode.get("enabled") is True and not has_active_exemption:
+        async with pool.acquire() as conn:
+            settings = await _settings(conn)
+            generation_rows = []
+            if not _test_environment.get() and rows_before_fetch:
+                generation_rows = await conn.fetch("""SELECT user_id,drive_generation FROM subscription_activation
+                    WHERE user_id=ANY($1::bigint[])""", [int(user["id"]) for user in rows_before_fetch])
+            activation_generations = {int(row["user_id"]): int(row["drive_generation"])
+                                      for row in generation_rows}
+            manifest = []
+            for user in rows_before_fetch:
+                content = "" if user["status"] == "pending_delete" else await build_manifest_content(
+                    conn, user, b"", {}, settings, servers=[],
+                    public_base_url=str(request.base_url).rstrip("/"), maintenance_mode=maintenance_mode)
+                item = {"id": user["id"], "slug": user["slug"], "status": user["status"],
+                    "enabled": user["enabled"], "drive_file_id": user["drive_file_id"],
+                    "name": user["name"], "content": content}
+                generation = activation_generations.get(int(user["id"]))
+                if generation is not None:
+                    item["activation_generation"] = generation
+                manifest.append(item)
+        log.info("Apps Script maintenance manifest generated without upstream: users=%d", len(manifest))
         return {"users": manifest, "generated_at": datetime.now(timezone.utc).isoformat()}
 
     # A cold start or expired cache makes this request fetch the upstream itself.
@@ -4754,15 +4928,39 @@ async def sync_manifest(request: Request):
                     JOIN {activation_table} a ON a.user_id=u.id
                     WHERE u.status='active' AND u.enabled=TRUE AND (u.expires_at IS NULL OR u.expires_at>now())
                       AND a.activated_at IS NULL ORDER BY u.id""")
+            maintenance_rows = [user for user in rows_before_fetch if _maintenance_blocks_user(user, maintenance_mode)]
+            blocked_ids = {int(user["id"]) for user in maintenance_rows}
+            activation_rows = [user for user in activation_rows if int(user["id"]) not in blocked_ids]
+            generation_rows = []
+            if not _test_environment.get() and activation_rows + maintenance_rows:
+                generation_rows = await conn.fetch("""SELECT user_id,drive_generation FROM subscription_activation
+                    WHERE user_id=ANY($1::bigint[])""",
+                    [int(user["id"]) for user in activation_rows + maintenance_rows])
+            activation_generations = {int(row["user_id"]): int(row["drive_generation"])
+                                      for row in generation_rows}
             activation_manifest = []
-            if activation_rows:
+            if activation_rows or maintenance_rows:
                 settings = await _settings(conn)
                 for user in activation_rows:
                     content = await build_manifest_content(conn, user, b"", {}, settings, servers=[],
-                        public_base_url=str(request.base_url).rstrip("/"))
-                    activation_manifest.append({"id": user["id"], "slug": user["slug"], "status": user["status"],
+                        public_base_url=str(request.base_url).rstrip("/"), maintenance_mode=maintenance_mode)
+                    item = {"id": user["id"], "slug": user["slug"], "status": user["status"],
                         "enabled": user["enabled"], "drive_file_id": user["drive_file_id"],
-                        "name": user["name"], "content": content})
+                        "name": user["name"], "content": content}
+                    generation = activation_generations.get(int(user["id"]))
+                    if generation is not None:
+                        item["activation_generation"] = generation
+                    activation_manifest.append(item)
+                for user in maintenance_rows:
+                    content = await build_manifest_content(conn, user, b"", {}, settings, servers=[],
+                        public_base_url=str(request.base_url).rstrip("/"), maintenance_mode=maintenance_mode)
+                    item = {"id": user["id"], "slug": user["slug"], "status": user["status"],
+                        "enabled": user["enabled"], "drive_file_id": user["drive_file_id"],
+                        "name": user["name"], "content": content}
+                    generation = activation_generations.get(int(user["id"]))
+                    if generation is not None:
+                        item["activation_generation"] = generation
+                    activation_manifest.append(item)
         if not rows and not activation_manifest:
             raise
         manifest = [{"id": user["id"], "slug": user["slug"], "status": user["status"],
@@ -4789,7 +4987,7 @@ async def sync_manifest(request: Request):
         for user in rows:
             content = "" if user["status"] == "pending_delete" else await build_manifest_content(
                 conn, user, body, headers, settings, servers,
-                public_base_url=str(request.base_url).rstrip("/"))
+                public_base_url=str(request.base_url).rstrip("/"), maintenance_mode=maintenance_mode)
             item = {"id": user["id"], "slug": user["slug"], "status": user["status"], "enabled": user["enabled"],
                     "drive_file_id": user["drive_file_id"], "name": user["name"], "content": content}
             generation = activation_generations.get(int(user["id"]))

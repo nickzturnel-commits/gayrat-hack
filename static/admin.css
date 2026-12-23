@@ -515,10 +515,46 @@ html:has(dialog[open]),body:has(dialog[open]){overflow:hidden;overscroll-behavio
 .mcp-pin-error[hidden]{display:none}
 .mcp-pin-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:3px}
 .mcp-pin-actions .button{min-height:43px;justify-content:center}
+.maintenance-settings-section{margin-top:18px}
+.maintenance-control-card{display:grid;gap:13px;padding:17px;border-radius:9px;box-shadow:none}
+.maintenance-control-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}
+.maintenance-control-head>div{display:grid;gap:5px}
+.maintenance-control-head b{font-size:13px}
+.maintenance-control-head small,.maintenance-control-card>p{color:var(--muted);font-size:11px;line-height:1.55}
+.maintenance-control-card>p{margin:0}
+.maintenance-preview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.maintenance-preview span{padding:9px 10px;border:1px solid var(--line);border-radius:6px;background:#0d1311;color:var(--text);font-size:10px;line-height:1.4}
+.maintenance-control-actions{display:flex;flex-wrap:wrap;gap:8px;padding-top:11px;border-top:1px solid var(--line)}
+.maintenance-dialog{display:grid;gap:13px;padding:18px}
+.maintenance-dialog-copy{margin:0;color:var(--muted);font-size:12px;line-height:1.6}
+.maintenance-search{display:grid;gap:6px}
+.maintenance-user-list{display:grid;max-height:min(55dvh,520px);overflow:auto;border:1px solid var(--line);border-radius:8px;background:#0d1311;overscroll-behavior:contain}
+.maintenance-user-row{display:grid;grid-template-columns:20px minmax(0,1fr) auto;align-items:center;gap:10px;padding:11px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+.maintenance-user-row:last-child{border-bottom:0}
+.maintenance-user-row:hover{background:#151e19}
+.maintenance-user-row>input{width:17px;height:17px;margin:0;accent-color:var(--green)}
+.maintenance-user-copy{display:grid;min-width:0;gap:3px}
+.maintenance-user-copy strong{overflow:hidden;color:var(--text);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+.maintenance-user-copy small{color:var(--faint);font:10px "DM Mono",monospace}
+.maintenance-user-row>.badge{max-width:155px;white-space:normal;text-align:center}
+.maintenance-empty{margin:0;padding:16px;color:var(--muted);font-size:12px;text-align:center}
+.maintenance-error{margin:0;padding:9px 11px;border:1px solid #704944;border-radius:6px;background:#291b19;color:var(--red);font-size:11px;line-height:1.45}
+.maintenance-error[hidden]{display:none}
+.maintenance-dialog-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:3px}
+.maintenance-dialog-actions .button{min-height:43px;justify-content:center}
 @media(max-width:760px){
   .mcp-control-card{padding:14px}
   .mcp-control-main{align-items:stretch;flex-direction:column;gap:14px}
   .mcp-control-main>.button{width:100%}
   .mcp-pin-dialog{gap:13px;padding:15px}
   .mcp-pin-entry{min-height:56px;font-size:25px}
+  .maintenance-control-card{padding:14px}
+  .maintenance-control-head{align-items:flex-start}
+  .maintenance-preview{grid-template-columns:minmax(0,1fr)}
+  .maintenance-control-actions{display:grid;grid-template-columns:minmax(0,1fr)}
+  .maintenance-control-actions .button{width:100%;justify-content:center}
+  .maintenance-dialog{gap:11px;padding:14px}
+  .maintenance-user-row{grid-template-columns:20px minmax(0,1fr);gap:8px;padding:10px}
+  .maintenance-user-row>.badge{grid-column:2;justify-self:start;max-width:none}
+  .maintenance-dialog-actions{grid-template-columns:minmax(0,1fr)}
 }

@@ -914,6 +914,31 @@ def install(app: FastAPI, panel) -> bool:
             None if row["user_id"] is None else targets, sync_drive)}
 
     @safe_tool()
+    async def get_maintenance_mode() -> dict[str, Any]:
+        """Показывает состояние техработ и список подписок, которые можно оставить рабочими."""
+        return await admin_api("GET", "/api/admin/maintenance")
+
+    @safe_tool()
+    async def set_maintenance_mode(
+        enabled: bool, exempt_user_ids: list[int] | None = None, confirm: bool = False,
+    ) -> dict[str, Any]:
+        """Включает или завершает техработы и сразу обновляет Drive. Указанные ID остаются обычными; прочие активные подписки получают три временные заглушки. Без exempt_user_ids текущий список исключений сохраняется; передай [] чтобы очистить его."""
+        await require_confirm(confirm)
+        if not isinstance(enabled, bool):
+            raise ToolError("enabled должен быть true или false")
+        ids = exempt_user_ids
+        if ids is not None:
+            if not isinstance(ids, list):
+                raise ToolError("exempt_user_ids должен быть списком ID подписок")
+            if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in ids):
+                raise ToolError("exempt_user_ids должен содержать положительные целые ID")
+            if len(ids) != len(set(ids)):
+                raise ToolError("exempt_user_ids содержит повторяющиеся ID")
+        return await admin_api("PUT", "/api/admin/maintenance", {
+            "enabled": enabled, "exempt_user_ids": ids,
+        })
+
+    @safe_tool()
     async def get_settings() -> dict[str, Any]:
         """Reads primary panel configuration and safe integration readiness flags."""
         return await admin_api("GET", "/api/admin/settings?cached=1")

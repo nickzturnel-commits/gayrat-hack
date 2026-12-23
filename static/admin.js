@@ -1243,6 +1243,7 @@
     const sas = data.sas || {};
     const happ = data.happ || {};
     const mcp = data.mcp || {};
+    const maintenance = data.maintenance || { enabled: false, exempt_user_ids: [], subscriptions: [] };
     let currentProfileFormat = settings.profile_format === 'json' ? 'json' : 'url';
     deviceLimitBounds = data.device_limit_bounds || deviceLimitBounds;
     const deviceMin = Number(deviceLimitBounds?.min);
@@ -1265,6 +1266,14 @@
           </div>
           <div class="mcp-control-meta"><span>PIN-код</span><strong class="${mcp.pin_configured ? 'tone-good' : 'tone-warn'}">${mcp.pin_configured ? 'Настроен в окружении' : 'Не настроен'}</strong></div>
           <small class="mcp-control-note">Для каждого включения и отключения потребуется PIN. Сам код в панели не показывается.</small>
+        </article>
+      </div>` : ''}
+      ${!testMode ? `<div class="form-section maintenance-settings-section"><p class="eyebrow">ДОСТУП К ПОДПИСКАМ</p><h2>Технические работы</h2>
+        <article class="maintenance-control-card surface-card">
+          <div class="maintenance-control-head"><div><b>${maintenance.enabled ? 'Технические работы включены' : 'Технические работы выключены'}</b><small>${maintenance.enabled ? `Обычные подписки получают три заглушки. Рабочими оставлены: ${maintenance.exempt_user_ids.length}.` : 'Можно временно закрыть подписки и оставить выбранные рабочими.'}</small></div><span class="badge ${maintenance.enabled ? 'badge-warn' : 'badge-muted'}">${maintenance.enabled ? 'Идут' : 'Выключены'}</span></div>
+          <p>Пока режим включён, можно менять каталог серверов и настройки подписок. Эти изменения появятся в обычных профилях после завершения техработ и полной синхронизации Drive.</p>
+          <div class="maintenance-preview"><span>Проводятся технические работы</span><span>Обычно занимает 40 мин</span><span>В скором времени всё будет работать</span></div>
+          <div class="maintenance-control-actions"><button id="configureMaintenance" class="button ${maintenance.enabled ? 'button-secondary' : 'button-primary'}" type="button">${maintenance.enabled ? 'Выбрать рабочие подписки' : 'Включить техработы'}</button>${maintenance.enabled ? '<button id="finishMaintenance" class="button button-danger" type="button">Завершить техработы</button>' : ''}</div>
         </article>
       </div>` : ''}
       <div class="form-section"><p class="eyebrow">ФОРМАТ DRIVE</p><h2>Что получает Happ</h2>
@@ -1298,6 +1307,94 @@
       </div>
       <div class="form-actions"><button class="button button-primary" type="submit">Сохранить настройки</button></div>
     </form>`;
+    const configureMaintenance = $('#configureMaintenance');
+    if (configureMaintenance) configureMaintenance.addEventListener('click', () => {
+      const selected = new Set((maintenance.exempt_user_ids || []).map(Number));
+      const subscriptions = maintenance.subscriptions || [];
+      const rows = subscriptions.map(user => {
+        const id = Number(user.id);
+        const isActive = user.currently_active === true;
+        return `<label class="maintenance-user-row" data-maintenance-row data-maintenance-search="${esc(`${user.name} ${id}`.toLowerCase())}">
+          <input type="checkbox" data-maintenance-user value="${id}" ${selected.has(id) ? 'checked' : ''}>
+          <span class="maintenance-user-copy"><strong>${esc(user.name)}</strong><small>Подписка №${id}</small></span>
+          <span class="badge ${isActive ? 'badge-good' : 'badge-muted'}">${isActive ? 'Работает' : 'Выключена или истёк срок'}</span>
+        </label>`;
+      }).join('');
+      openModal(maintenance.enabled ? 'Рабочие подписки' : 'Включить технические работы', `<form id="maintenanceForm" class="maintenance-dialog" novalidate>
+        <p class="maintenance-dialog-copy">Выбранные подписки сохранят обычные серверы. Для остальных будут выданы три нерабочие записи с сообщениями о техработах. Исключение не включает подписку, которая уже отключена или просрочена.</p>
+        <label class="maintenance-search"><span class="visually-hidden">Поиск подписки</span><input id="maintenanceSearch" type="search" autocomplete="off" placeholder="Найти подписку по имени или ID"></label>
+        <div id="maintenanceUserList" class="maintenance-user-list">${rows || '<p class="maintenance-empty">Нет подписок для выбора.</p>'}</div>
+        <p id="maintenanceError" class="maintenance-error" role="alert" hidden></p>
+        <div class="maintenance-dialog-actions"><button id="cancelMaintenance" class="button button-secondary" type="button">Отмена</button><button id="saveMaintenance" class="button button-primary" type="submit">${maintenance.enabled ? 'Сохранить и обновить Drive' : 'Включить и обновить Drive'}</button></div>
+      </form>`);
+      const form = $('#maintenanceForm');
+      const list = $('#maintenanceUserList');
+      const search = $('#maintenanceSearch');
+      const error = $('#maintenanceError');
+      const submit = $('#saveMaintenance');
+      $('#cancelMaintenance').addEventListener('click', () => $('#modal').close());
+      search.addEventListener('input', () => {
+        const query = search.value.trim().toLowerCase();
+        $$('[data-maintenance-row]', list).forEach(row => {
+          row.classList.toggle('hidden', query !== '' && !row.dataset.maintenanceSearch.includes(query));
+        });
+      });
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (form.dataset.busy === '1') return;
+        const exemptUserIds = $$('[data-maintenance-user]:checked', list).map(input => Number(input.value));
+        form.dataset.busy = '1';
+        submit.disabled = true;
+        submit.innerHTML = '<span class="spinner"></span><span>Сохраняю режим и обновляю Drive…</span>';
+        try {
+          const result = await api('/api/admin/maintenance', {
+            method: 'PUT', body: { enabled: true, exempt_user_ids: exemptUserIds }
+          });
+          $('#modal').close();
+          toast(resultText(result, 'Технические работы включены'));
+          await settings(root);
+        } catch (failure) {
+          error.textContent = failure.message;
+          error.hidden = false;
+          submit.disabled = false;
+          submit.textContent = maintenance.enabled ? 'Сохранить и обновить Drive' : 'Включить и обновить Drive';
+          form.dataset.busy = '0';
+        }
+      });
+    });
+    const finishMaintenance = $('#finishMaintenance');
+    if (finishMaintenance) finishMaintenance.addEventListener('click', () => {
+      openModal('Завершить технические работы', `<form id="finishMaintenanceForm" class="maintenance-dialog" novalidate>
+        <p class="maintenance-dialog-copy">Обычные серверы вернутся в подписки. Все сохранённые изменения панели будут отправлены в Drive.</p>
+        <p id="finishMaintenanceError" class="maintenance-error" role="alert" hidden></p>
+        <div class="maintenance-dialog-actions"><button id="cancelFinishMaintenance" class="button button-secondary" type="button">Отмена</button><button id="confirmFinishMaintenance" class="button button-primary" type="submit">Завершить и обновить Drive</button></div>
+      </form>`);
+      const form = $('#finishMaintenanceForm');
+      const error = $('#finishMaintenanceError');
+      const submit = $('#confirmFinishMaintenance');
+      $('#cancelFinishMaintenance').addEventListener('click', () => $('#modal').close());
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (form.dataset.busy === '1') return;
+        form.dataset.busy = '1';
+        submit.disabled = true;
+        submit.innerHTML = '<span class="spinner"></span><span>Возвращаю профили и обновляю Drive…</span>';
+        try {
+          const result = await api('/api/admin/maintenance', {
+            method: 'PUT', body: { enabled: false, exempt_user_ids: maintenance.exempt_user_ids || [] }
+          });
+          $('#modal').close();
+          toast(resultText(result, 'Технические работы завершены'));
+          await settings(root);
+        } catch (failure) {
+          error.textContent = failure.message;
+          error.hidden = false;
+          submit.disabled = false;
+          submit.textContent = 'Завершить и обновить Drive';
+          form.dataset.busy = '0';
+        }
+      });
+    });
     const toggleMcp = $('#toggleMcp');
     if (toggleMcp) toggleMcp.addEventListener('click', () => {
       const nextEnabled = !mcp.enabled;
