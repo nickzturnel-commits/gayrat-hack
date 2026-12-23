@@ -20,6 +20,7 @@ import re
 import secrets
 import time
 import unicodedata
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
@@ -838,6 +839,164 @@ def _decode_subscription(body: bytes, *, tolerate_unsupported: bool = False) -> 
     return text
 
 
+def _validate_xray_outbound_schema(outbound: dict, source: str) -> None:
+    """Validate the Xray outbound subset that can be safely filtered by the catalog."""
+    protocol = outbound.get("protocol")
+    tag = outbound.get("tag")
+    label = f" outbound {tag!r}" if isinstance(tag, str) and tag else " outbound"
+    if not isinstance(protocol, str) or not protocol.strip():
+        raise ValueError(f"{source}:{label} должен содержать строковое поле protocol")
+    protocol = protocol.strip().lower()
+    if tag is not None and not isinstance(tag, str):
+        raise ValueError(f"{source}: поле tag у Xray {protocol} должно быть строкой")
+    if "remarks" in outbound and not isinstance(outbound["remarks"], str):
+        raise ValueError(f"{source}: поле remarks у Xray {protocol} должно быть строкой")
+
+    for key in ("settings", "streamSettings", "proxySettings", "muxSettings"):
+        if key in outbound and not isinstance(outbound[key], dict):
+            raise ValueError(f"{source}: поле {key} у Xray {protocol} должно быть объектом")
+    for key in ("sendThrough", "targetStrategy", "domainStrategy"):
+        if key in outbound and not isinstance(outbound[key], str):
+            raise ValueError(f"{source}: поле {key} у Xray {protocol} должно быть строкой")
+    proxy_settings = outbound.get("proxySettings")
+    if isinstance(proxy_settings, dict):
+        if "tag" in proxy_settings and not isinstance(proxy_settings["tag"], str):
+            raise ValueError(f"{source}: proxySettings.tag у Xray {protocol} должен быть строкой")
+        if "transportLayer" in proxy_settings and not isinstance(proxy_settings["transportLayer"], bool):
+            raise ValueError(f"{source}: proxySettings.transportLayer у Xray {protocol} должен быть boolean")
+    settings = outbound.get("settings", {})
+    stream = outbound.get("streamSettings", {})
+
+    # These outbounds are local routing/control entries, not subscription
+    # servers. Other protocols must be understood by the URI catalog so that
+    # SAS and per-user visibility rules can be applied before delivery.
+    if protocol in {"freedom", "direct", "blackhole", "block", "dns", "loopback"}:
+        return
+    if protocol not in {"vless", "vmess", "trojan", "ss", "shadowsocks"}:
+        raise ValueError(
+            f"{source}:{label}: Xray-протокол '{protocol}' не поддерживается каталогом; "
+            "его нельзя безопасно проверить и отфильтровать для подписки")
+    if not isinstance(settings, dict):
+        raise ValueError(f"{source}:{label}: Xray {protocol} должен содержать объект settings")
+
+    def endpoint(server: dict, item_label: str) -> None:
+        address, port = server.get("address"), server.get("port")
+        if not isinstance(address, str) or not address.strip():
+            raise ValueError(f"{source}:{label}: {item_label} должен содержать непустой address")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"{source}:{label}: {item_label} должен содержать port от 1 до 65535")
+
+    def server_list(field: str) -> list:
+        value = settings.get(field)
+        if not isinstance(value, list) or not value:
+            raise ValueError(f"{source}:{label}: settings.{field} должен быть непустым массивом")
+        if any(not isinstance(item, dict) for item in value):
+            raise ValueError(f"{source}:{label}: каждый элемент settings.{field} должен быть объектом")
+        return value
+
+    if protocol in {"vless", "vmess"}:
+        for index, server in enumerate(server_list("vnext"), 1):
+            endpoint(server, f"settings.vnext[{index}]")
+            users = server.get("users")
+            if not isinstance(users, list) or not users:
+                raise ValueError(f"{source}:{label}: settings.vnext[{index}].users должен быть непустым массивом")
+            for user_index, user in enumerate(users, 1):
+                if not isinstance(user, dict) or not isinstance(user.get("id"), str) or not user["id"].strip():
+                    raise ValueError(f"{source}:{label}: пользователь {user_index} должен содержать непустой id")
+                try:
+                    uuid.UUID(user["id"].strip())
+                except (ValueError, AttributeError):
+                    raise ValueError(f"{source}:{label}: id пользователя {protocol.upper()} должен быть UUID")
+                if "encryption" in user and not isinstance(user["encryption"], str):
+                    raise ValueError(f"{source}:{label}: encryption пользователя должен быть строкой")
+                if "flow" in user and not isinstance(user["flow"], str):
+                    raise ValueError(f"{source}:{label}: flow пользователя должен быть строкой")
+                if protocol == "vmess":
+                    if "alterId" in user and (type(user["alterId"]) is not int or user["alterId"] < 0):
+                        raise ValueError(f"{source}:{label}: alterId VMess должен быть неотрицательным целым числом")
+                    if "security" in user and not isinstance(user["security"], str):
+                        raise ValueError(f"{source}:{label}: security VMess должен быть строкой")
+    else:
+        servers = server_list("servers")
+        for index, server in enumerate(servers, 1):
+            endpoint(server, f"settings.servers[{index}]")
+            if protocol == "trojan":
+                if not isinstance(server.get("password"), str) or not server["password"]:
+                    raise ValueError(f"{source}:{label}: settings.servers[{index}].password обязателен")
+            elif (not isinstance(server.get("method"), str) or not server["method"].strip()
+                  or not isinstance(server.get("password"), str) or not server["password"]):
+                raise ValueError(f"{source}:{label}: Shadowsocks server должен содержать method и password")
+
+    if not stream:
+        return
+    network = stream.get("network", "tcp")
+    security = stream.get("security", "none")
+    if not isinstance(network, str) or network.lower() not in {
+            "tcp", "kcp", "ws", "http", "grpc", "httpupgrade", "xhttp"}:
+        raise ValueError(f"{source}:{label}: неподдерживаемый Xray transport network")
+    allowed_security = {"none", "tls", "reality"} if protocol == "vless" else {"none", "tls"}
+    if not isinstance(security, str) or security.lower() not in allowed_security:
+        raise ValueError(f"{source}:{label}: неподдерживаемый Xray transport security")
+    transport_keys = {"tcpSettings", "kcpSettings", "wsSettings", "httpSettings", "grpcSettings",
+                      "httpupgradeSettings", "xhttpSettings"}
+    for key in transport_keys | {"tlsSettings", "realitySettings"}:
+        if key in stream and not isinstance(stream[key], dict):
+            raise ValueError(f"{source}:{label}: streamSettings.{key} должен быть объектом")
+    if security.lower() == "reality" and not stream.get("realitySettings"):
+        raise ValueError(f"{source}:{label}: для Reality нужен объект realitySettings")
+
+    def check_fields(obj: dict, field_types: dict[str, type], path: str) -> None:
+        for field, expected in field_types.items():
+            if field not in obj:
+                continue
+            value = obj[field]
+            if expected is int and type(value) is int:
+                continue
+            if expected is bool and isinstance(value, bool):
+                continue
+            if expected is list and isinstance(value, list):
+                continue
+            if expected is dict and isinstance(value, dict):
+                continue
+            if expected is str and isinstance(value, str):
+                continue
+            raise ValueError(f"{source}:{label}: {path}.{field} имеет некорректный тип")
+
+    tls = stream.get("tlsSettings", {})
+    check_fields(tls, {"serverName": str, "fingerprint": str, "minVersion": str,
+                       "maxVersion": str, "allowInsecure": bool, "disableSystemRoot": bool,
+                       "alpn": list}, "streamSettings.tlsSettings")
+    if isinstance(tls.get("alpn"), list) and any(not isinstance(item, str) for item in tls["alpn"]):
+        raise ValueError(f"{source}:{label}: tlsSettings.alpn должен содержать только строки")
+    reality = stream.get("realitySettings", {})
+    check_fields(reality, {"serverName": str, "fingerprint": str, "publicKey": str,
+                           "password": str, "shortId": str, "spiderX": str, "pqv": str},
+                 "streamSettings.realitySettings")
+    if security.lower() == "reality" and not (
+            isinstance(reality.get("publicKey") or reality.get("password"), str)
+            and (reality.get("publicKey") or reality.get("password"))):
+        raise ValueError(f"{source}:{label}: realitySettings должен содержать publicKey")
+
+    ws = stream.get("wsSettings", {})
+    if "headers" in ws and (not isinstance(ws["headers"], dict)
+                             or any(not isinstance(k, str) or not isinstance(v, str)
+                                    for k, v in ws["headers"].items())):
+        raise ValueError(f"{source}:{label}: wsSettings.headers должен быть объектом строк")
+    check_fields(ws, {"path": str, "maxEarlyData": int, "useBrowserForwarding": bool},
+                 "streamSettings.wsSettings")
+    http = stream.get("httpSettings", {})
+    check_fields(http, {"host": list, "path": str}, "streamSettings.httpSettings")
+    if any(not isinstance(item, str) for item in http.get("host", [])):
+        raise ValueError(f"{source}:{label}: httpSettings.host должен содержать только строки")
+    grpc = stream.get("grpcSettings", {})
+    check_fields(grpc, {"serviceName": str, "authority": str, "multiMode": bool,
+                        "mode": str}, "streamSettings.grpcSettings")
+    xhttp = stream.get("xhttpSettings", {})
+    check_fields(xhttp, {"path": str, "host": str, "mode": str}, "streamSettings.xhttpSettings")
+    if "extra" in xhttp and not isinstance(xhttp["extra"], (dict, str)):
+        raise ValueError(f"{source}:{label}: xhttpSettings.extra должен быть объектом или строкой")
+
+
 def _parse_xray_json_body(body: bytes, source: str = "источник") -> dict:
     """Parse a native Xray JSON feed without first converting its nodes to links."""
     text = body.decode("utf-8-sig", errors="strict").strip()
@@ -870,8 +1029,24 @@ def _parse_xray_json_body(body: bytes, source: str = "источник") -> dict
                            or not profile["outbounds"] for profile in profiles):
         raise ValueError(f"{source} не вернул Xray JSON с непустым массивом outbounds")
     for profile in profiles:
-        if any(not isinstance(outbound, dict) for outbound in profile["outbounds"]):
-            raise ValueError(f"{source} содержит некорректный элемент outbounds")
+        for field, expected_type in (("meta", dict), ("routing", dict), ("inbounds", list)):
+            if field in profile and not isinstance(profile[field], expected_type):
+                raise ValueError(f"{source}: поле {field} имеет некорректный тип Xray JSON")
+        if isinstance(profile.get("inbounds"), list) and any(
+                not isinstance(inbound, dict) for inbound in profile["inbounds"]):
+            raise ValueError(f"{source}: каждый элемент inbounds должен быть объектом")
+        routing = profile.get("routing")
+        if isinstance(routing, dict):
+            for field in ("rules", "balancers"):
+                if field in routing and (not isinstance(routing[field], list)
+                                          or any(not isinstance(item, dict) for item in routing[field])):
+                    raise ValueError(f"{source}: routing.{field} должен быть массивом объектов")
+        if "dns" in profile and not isinstance(profile["dns"], dict):
+            raise ValueError(f"{source}: поле dns должно быть объектом Xray JSON")
+        for index, outbound in enumerate(profile["outbounds"], 1):
+            if not isinstance(outbound, dict):
+                raise ValueError(f"{source} содержит некорректный элемент outbounds[{index}]")
+            _validate_xray_outbound_schema(outbound, source)
         _set_xray_server_description(profile)
 
     # Some providers publish a JSON array of individual Xray profiles. Drive
@@ -892,6 +1067,15 @@ def _parse_xray_json_body(body: bytes, source: str = "источник") -> dict
                 item["remarks"] = profile_name
             outbounds.append(item)
     normalized["outbounds"] = outbounds
+    for outbound in normalized["outbounds"]:
+        if str(outbound.get("protocol", "")).lower() in {
+                "freedom", "direct", "blackhole", "block", "dns", "loopback"}:
+            continue
+        if not _xray_outbound_records(normalized, outbound):
+            tag = outbound.get("tag") or outbound.get("remarks") or outbound.get("protocol", "unknown")
+            raise ValueError(
+                f"{source}: Xray outbound '{tag}' не содержит доступного каталогу сервера; "
+                "профиль не будет отдан без проверки видимости")
     return normalized
 
 
@@ -946,13 +1130,7 @@ def _xray_outbound_records(document: dict, outbound: dict) -> list[tuple[str, di
 
 def _xray_outbound_is_proxy(outbound: dict) -> bool:
     protocol = str(outbound.get("protocol", "")).lower()
-    if protocol in {"freedom", "blackhole", "dns", "loopback", "direct",
-                    "selector", "balancer", "observatory"}:
-        return False
-    settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
-    return (isinstance(settings.get("servers"), list)
-            or isinstance(settings.get("vnext"), list)
-            or isinstance(outbound.get("streamSettings"), dict))
+    return protocol not in {"freedom", "direct", "blackhole", "block", "dns", "loopback"}
 
 
 def merge_xray_json_bodies(primary_body: bytes, secondary_body: bytes | None = None) -> bytes:
@@ -971,13 +1149,12 @@ def merge_xray_json_bodies(primary_body: bytes, secondary_body: bytes | None = N
                 continue
             records = _xray_outbound_records(document, outbound)
             if not records:
-                protocol = str(outbound.get("protocol", "")).lower()
-                if sas and _xray_outbound_is_proxy(outbound):
-                    names = [str(outbound.get("remarks") or outbound.get("tag") or ""),
-                             str(document.get("remarks") or document.get("name") or "")]
-                    if any(_is_excluded_sas_name(name) for name in names):
-                        continue
-                if not sas or _xray_outbound_is_proxy(outbound):
+                if _xray_outbound_is_proxy(outbound):
+                    protocol = str(outbound.get("protocol") or "unknown")
+                    raise ValueError(
+                        f"Xray {protocol} outbound не удалось сопоставить с каталогом; "
+                        "объединение остановлено, чтобы не обходить фильтры видимости")
+                if not sas:
                     selected.append(copy.deepcopy(outbound))
                 continue
             keep: list[dict] = []
@@ -1130,8 +1307,10 @@ def _invalid_payload(body: bytes, content_type: str, *, allow_native_json: bool 
         try:
             _parse_xray_json_body(body, "Апстрим")
             return None
-        except (ValueError, UnicodeDecodeError, json.JSONDecodeError, base64.binascii.Error):
-            pass
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError, base64.binascii.Error) as exc:
+            looks_like_json = body.lstrip(b"\xef\xbb\xbf \t\r\n").startswith((b"{", b"["))
+            if looks_like_json:
+                return str(exc)
     compact = b"".join(body.split())
     candidates = [body]
     if compact:
@@ -2097,7 +2276,9 @@ def _subscription_uris_for_catalog(body: bytes | None) -> tuple[list[str], bool]
     try:
         _parse_xray_json_body(body, "Подписка")
         native_json = True
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, base64.binascii.Error):
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, base64.binascii.Error) as exc:
+        if body.lstrip(b"\xef\xbb\xbf \t\r\n").startswith((b"{", b"[")):
+            raise HTTPException(502, str(exc)) from exc
         native_json = False
     text = _decode_subscription(body, tolerate_unsupported=native_json)
     return _extract_uris(text, tolerate_unsupported=native_json), native_json
@@ -2108,9 +2289,8 @@ async def _sync_servers(conn, body: bytes, *, primary_body: bytes | None = None,
     uris, native_json = _subscription_uris_for_catalog(body)
     if not uris:
         if native_json:
-            # The JSON profile may contain valid proxy types which the admin
-            # URI catalog does not understand. Keep the last catalog snapshot;
-            # JSON delivery still preserves those raw outbounds.
+            # A valid source with only non-proxy control outbounds cannot
+            # replace the current server catalog or produce a usable profile.
             return []
         raise HTTPException(502, "В списке апстрима нет VPN-серверов")
     parsed = [parse_server_uri(uri) for uri in uris]
@@ -2671,14 +2851,13 @@ async def _build_manifest_json(conn, user, body: bytes, servers: list[dict]) -> 
             continue
         records = _xray_outbound_records(document, outbound)
         if not records:
-            output_outbounds.append(copy.deepcopy(outbound))
             if _xray_outbound_is_proxy(outbound):
-                # Keep native Xray proxy outbounds that the URI-based admin
-                # catalog does not know how to inspect. JSON mode must not
-                # reject or rewrite a valid provider config just to list it.
-                visible_count += 1
-                if first_visible_outbound is None:
-                    first_visible_outbound = copy.deepcopy(outbound)
+                protocol = str(outbound.get("protocol") or "unknown")
+                raise HTTPException(
+                    502,
+                    f"Xray {protocol} outbound не удалось сопоставить с каталогом; "
+                    "подписка не будет отдана без применения настроек видимости.")
+            output_outbounds.append(copy.deepcopy(outbound))
             continue
 
         selected: list[tuple[dict, dict, str]] = []

@@ -475,7 +475,7 @@ class NativeXrayJsonTests(unittest.TestCase):
             "streamSettings": {"network": "tcp", "security": "none"},
         }
 
-    def test_native_json_merge_preserves_raw_configs_and_only_renames_description(self):
+    def test_native_json_rejects_unrecognized_proxy_protocol_instead_of_preserving_it(self):
         primary_outbound = self.outbound("main.example", "00000000-0000-4000-8000-000000000061",
                                          tag="Primary node")
         opaque_outbound = {
@@ -492,13 +492,16 @@ class NativeXrayJsonTests(unittest.TestCase):
         }
         sas = {"meta": {"serverDescription": "Old SAS"}, "outbounds": [sas_outbound]}
 
+        with self.assertRaisesRegex(ValueError, "vendor-tunnel"):
+            panel.merge_xray_json_bodies(json.dumps(primary).encode(), json.dumps(sas).encode())
+
+        primary["outbounds"] = [primary_outbound]
         merged = json.loads(panel.merge_xray_json_bodies(
             json.dumps(primary).encode(), json.dumps(sas).encode()))
-
         self.assertEqual(merged["meta"], {"serverDescription": "SecureX", "keep": "intact"})
         self.assertEqual(merged["inbounds"], primary["inbounds"])
         self.assertEqual(merged["routing"], primary["routing"])
-        self.assertEqual(merged["outbounds"], [primary_outbound, opaque_outbound, sas_outbound])
+        self.assertEqual(merged["outbounds"], [primary_outbound, sas_outbound])
 
     def test_native_json_array_is_flattened_and_missing_description_is_not_added(self):
         first = {"remarks": "Main profile", "outbounds": [self.outbound(
@@ -513,7 +516,7 @@ class NativeXrayJsonTests(unittest.TestCase):
         self.assertEqual(len(merged["outbounds"]), 2)
         self.assertEqual(merged["outbounds"][1]["remarks"], "SAS profile")
 
-    def test_json_mode_accepts_valid_xray_outbounds_the_url_converter_does_not_map(self):
+    def test_json_mode_rejects_proxy_outbounds_the_catalog_cannot_filter(self):
         native = {
             "outbounds": [{
                 "protocol": "vendor-tunnel", "tag": "Opaque node",
@@ -523,8 +526,11 @@ class NativeXrayJsonTests(unittest.TestCase):
         }
         body = json.dumps(native).encode()
 
-        self.assertIsNone(panel._invalid_payload(body, "application/json", allow_native_json=True))
-        self.assertEqual(json.loads(panel.merge_xray_json_bodies(body))["outbounds"], native["outbounds"])
+        error = panel._invalid_payload(body, "application/json", allow_native_json=True)
+
+        self.assertIn("vendor-tunnel", error)
+        with self.assertRaisesRegex(ValueError, "vendor-tunnel"):
+            panel.merge_xray_json_bodies(body)
 
 
 class NativeJsonCatalogTests(unittest.IsolatedAsyncioTestCase):
@@ -556,15 +562,16 @@ class NativeJsonCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["meta"]["serverDescription"], "SecureX")
         self.assertEqual([item["tag"] for item in result["outbounds"]], ["Main", "SAS"])
 
-    async def test_unconvertible_native_json_keeps_catalog_refresh_from_failing(self):
+    async def test_unconvertible_native_json_fails_catalog_refresh_closed(self):
         body = json.dumps({"outbounds": [{
             "protocol": "vendor-tunnel", "settings": {"servers": [{"address": "opaque", "port": 443}]},
             "streamSettings": {"network": "quic"},
         }]}).encode()
 
-        result = await panel._sync_servers(FakeConn(), body)
-
-        self.assertEqual(result, [])
+        with self.assertRaises(HTTPException) as error:
+            await panel._sync_servers(FakeConn(), body)
+        self.assertEqual(error.exception.status_code, 502)
+        self.assertIn("vendor-tunnel", str(error.exception.detail))
 
     async def test_database_lock_timeout_is_a_retryable_503(self):
         class LockedConn(FakeConn):
