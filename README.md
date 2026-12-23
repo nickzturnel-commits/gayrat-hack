@@ -112,7 +112,7 @@ The project has no dependency on an Apps Script trigger recreation: the existing
 
 ## MCP for AI agents
 
-Set `mcp_hash` in Render to a private 64-character hexadecimal value. The MCP endpoint is `https://zeva-online.onrender.com/mcp/agent/<mcp_hash>` and uses Streamable HTTP. If the variable is empty, the endpoint is not mounted. The secret in the URL grants administrative access; keep it out of source control, screenshots, and shared logs. Access logs redact this path segment.
+Set `mcp_hash` in Render to a private 64-character hexadecimal value. The MCP endpoint is `https://<server>/mcp/agent/<mcp_hash>` and uses Streamable HTTP. If the variable is empty, the endpoint is not mounted. The secret in the URL grants administrative access; keep it out of source control, screenshots, and shared logs. Access logs redact this path segment.
 
 To control the endpoint from **Settings → Управление MCP**, set `password_mcp` in Render to an eight-digit numeric PIN. Each enable or disable action asks for this PIN. The state is stored in PostgreSQL and checked on every MCP HTTP request, so disabling access takes effect without a redeploy; blocked calls receive HTTP 503 with `MCP сервер отключен администратором`. The endpoint must have been configured with `mcp_hash` when the service started. If the PIN is missing or malformed, the panel shows that configuration issue and disables the toggle.
 
