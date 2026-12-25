@@ -542,6 +542,31 @@ html:has(dialog[open]),body:has(dialog[open]){overflow:hidden;overscroll-behavio
 .maintenance-error[hidden]{display:none}
 .maintenance-dialog-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:3px}
 .maintenance-dialog-actions .button{min-height:43px;justify-content:center}
+.event-journal-section{margin-top:24px;padding:0 0 18px;border:0;background:transparent;box-shadow:none}
+.event-journal-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:12px}
+.event-journal-heading h2{margin:0 0 5px}
+.event-journal-copy{max-width:560px;margin:0;color:var(--muted);font-size:11px;line-height:1.55}
+.event-journal-heading>.button{flex:none}
+.event-journal-list{display:grid;gap:8px}
+.event-journal-item{display:grid;gap:9px;padding:14px 15px;border:1px solid var(--line);border-radius:8px;background:var(--surface,#101713)}
+.event-journal-meta{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--faint);font-size:10px}
+.event-journal-meta>span{color:var(--green);font-weight:650}
+.event-journal-title{display:grid;gap:3px;min-width:0}
+.event-journal-title strong{overflow-wrap:anywhere;color:var(--text);font-size:12px}
+.event-journal-title>span{color:var(--muted);font-size:10px}
+.event-journal-fields{display:flex;flex-wrap:wrap;gap:5px}
+.event-journal-fields>span{padding:4px 7px;border:1px solid var(--line);border-radius:5px;color:var(--muted);font-size:9px}
+.event-journal-values{display:grid;gap:5px}
+.event-journal-value{display:grid;grid-template-columns:minmax(90px,140px) minmax(0,1fr);gap:8px;color:var(--muted);font-size:10px;line-height:1.45}
+.event-journal-value>b{min-width:0;overflow-wrap:anywhere;color:var(--text);font-weight:500}
+.event-journal-value i{color:var(--faint);font-style:normal}
+.event-journal-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px;border-top:1px solid var(--line)}
+.event-journal-state{color:var(--green);font-size:10px}
+.event-journal-state.is-undone{color:var(--faint)}
+.event-journal-state.is-locked{color:var(--amber,#d8a85f)}
+.event-journal-undo{min-height:32px;padding:0 10px;font-size:10px}
+.event-journal-empty{margin:0;padding:16px;border:1px dashed var(--line);border-radius:8px;color:var(--muted);font-size:11px;text-align:center}
+.event-journal-empty.is-error{color:var(--red)}
 @media(max-width:760px){
   .mcp-control-card{padding:14px}
   .mcp-control-main{align-items:stretch;flex-direction:column;gap:14px}
@@ -557,4 +582,10 @@ html:has(dialog[open]),body:has(dialog[open]){overflow:hidden;overscroll-behavio
   .maintenance-user-row{grid-template-columns:20px minmax(0,1fr);gap:8px;padding:10px}
   .maintenance-user-row>.badge{grid-column:2;justify-self:start;max-width:none}
   .maintenance-dialog-actions{grid-template-columns:minmax(0,1fr)}
+  .event-journal-heading{align-items:stretch;flex-direction:column}
+  .event-journal-heading>.button{width:100%;justify-content:center}
+  .event-journal-item{padding:12px}
+  .event-journal-value{grid-template-columns:minmax(0,1fr);gap:2px}
+  .event-journal-footer{align-items:stretch;flex-direction:column}
+  .event-journal-undo{width:100%;justify-content:center}
 }

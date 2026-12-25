@@ -140,9 +140,10 @@ def install(app: FastAPI, panel) -> bool:
             "Для поиска подписки по шестисимвольному ID профиля используй find_subscription_by_public_id; "
             "он вернёт внутренний user_id, который передавай существующим инструментам управления подписками. "
             "Массовые изменения выполняй пакетными инструментами. Перед созданием, изменением, удалением, "
-            "сбросом или синхронизацией передай confirm=true. Секретные ссылки возвращай только по явному запросу."
+            "сбросом или синхронизацией передай confirm=true. После изменений показывай журнал через list_recent_events; "
+            "отменяй событие только через undo_event с confirm=true. Секретные ссылки возвращай только по явному запросу."
         ),
-        version="1.0.0",
+        version="1.1.0",
     )
     # MCP tools call the local FastAPI admin routes in-process. Reuse one
     # ASGI client/connection pool instead of rebuilding the transport and
@@ -207,10 +208,34 @@ def install(app: FastAPI, panel) -> bool:
 
     def safe_tool():
         """Keep tool failures actionable instead of returning an empty MCP error."""
+        direct_journal_tools = {
+            "bulk_update_subscriptions", "bulk_deactivate_subscriptions", "bulk_set_activation_limits",
+            "set_subscription_visible_servers", "add_placeholder_server", "remove_placeholder_server",
+        }
+        journal_labels = {
+            "create_subscription": "Создание подписки", "update_subscription": "Изменение подписки",
+            "deactivate_subscription": "Отключение подписки", "bulk_update_subscriptions": "Массовое изменение подписок",
+            "bulk_deactivate_subscriptions": "Массовое отключение подписок",
+            "set_activation_limit": "Лимит Render-активации", "bulk_set_activation_limits": "Массовый лимит Render-активации",
+            "update_server": "Изменение сервера", "bulk_update_servers": "Массовое изменение серверов",
+            "bulk_rename_servers": "Переименование серверов", "bulk_set_server_visibility": "Видимость серверов",
+            "set_subscription_visible_servers": "Серверы подписки", "bulk_update_subscription_servers": "Серверы подписки",
+            "add_placeholder_server": "Добавление заглушки", "remove_placeholder_server": "Удаление заглушки",
+            "set_maintenance_mode": "Режим технических работ", "update_settings": "Настройки панели",
+            "refresh_server_sources": "Обновление каталога серверов", "clear_server_cache": "Перестроение каталога серверов",
+        }
         def decorate(fn):
             @functools.wraps(fn)
             async def wrapped(*args, **kwargs):
+                journal_action = f"MCP: {journal_labels.get(fn.__name__, fn.__name__)}"
+                actor_token = panel._journal_actor.set("mcp")
+                action_token = panel._journal_action.set(journal_action)
+                before = None
                 try:
+                    if fn.__name__ in direct_journal_tools:
+                        pool = await panel.state.db()
+                        async with pool.acquire() as conn:
+                            before = await panel._journal_snapshot(conn)
                     return await fn(*args, **kwargs)
                 except ToolError:
                     raise
@@ -222,6 +247,23 @@ def install(app: FastAPI, panel) -> bool:
                     raise ToolError(
                         f"Инструмент {fn.__name__} завершился с ошибкой ({type(exc).__name__}){detail}"
                     ) from None
+                finally:
+                    if before is not None:
+                        try:
+                            pool = await panel.state.db()
+                            async with pool.acquire() as conn:
+                                after = await panel._journal_snapshot(conn)
+                                changes = panel._journal_diff(before, after)
+                                if changes:
+                                    async with conn.transaction():
+                                        await panel._journal_store_changes(
+                                            conn, changes, action=journal_action, source="mcp",
+                                        )
+                        except Exception as journal_error:
+                            log.error("MCP journal write failed (tool=%s, error=%s)",
+                                      fn.__name__, type(journal_error).__name__)
+                    panel._journal_action.reset(action_token)
+                    panel._journal_actor.reset(actor_token)
             return mcp.tool()(wrapped)
         return decorate
 
@@ -942,6 +984,19 @@ def install(app: FastAPI, panel) -> bool:
     async def get_settings() -> dict[str, Any]:
         """Reads primary panel configuration and safe integration readiness flags."""
         return await admin_api("GET", "/api/admin/settings?cached=1")
+
+    @safe_tool()
+    async def list_recent_events() -> dict[str, Any]:
+        """Показывает последние 10 изменений панели и MCP без закрытых значений."""
+        return await admin_api("GET", "/api/admin/events")
+
+    @safe_tool()
+    async def undo_event(event_id: int, confirm: bool) -> dict[str, Any]:
+        """Отменяет событие из последних 10, если затронутые поля не менялись позже. Требует confirm=true."""
+        await require_confirm(confirm)
+        if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id < 1:
+            raise ToolError("event_id должен быть положительным целым числом")
+        return await admin_api("POST", f"/api/admin/events/{event_id}/undo", {})
 
     @safe_tool()
     async def update_settings(values: dict[str, Any], confirm: bool,

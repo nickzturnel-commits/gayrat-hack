@@ -40,6 +40,65 @@ import happ_limit
 log = logging.getLogger("vpn_panel")
 router = APIRouter()
 _test_environment = contextvars.ContextVar("panel_test_environment", default=False)
+_journal_actor = contextvars.ContextVar("panel_journal_actor", default="panel")
+_journal_action = contextvars.ContextVar("panel_journal_action", default="")
+
+# Only operator-controlled fields are journalled. Provider refresh metadata,
+# request counters and last-seen timestamps can change independently and must
+# not make an otherwise safe rollback overwrite newer activity.
+_JOURNAL_TABLES = {
+    "users": {
+        "keys": ("id",),
+        "fields": ("id", "name", "slug", "enabled", "expires_at", "note", "drive_file_id", "public_id",
+                   "title_override", "traffic_limit_bytes", "hide_traffic_usage", "include_sas",
+                   "device_limit", "device_limit_status", "device_limit_error", "happ_install_code",
+                   "limited_link", "status", "created_at"),
+        "label": "подписка",
+    },
+    "servers": {"keys": ("id",),
+                "fields": ("id", "original_name", "source_key", "source", "custom_name", "hidden",
+                           "sort_order", "provider_order", "present_upstream", "first_seen_at", "last_seen_at"),
+                "label": "сервер"},
+    "user_servers": {"keys": ("user_id", "server_id"),
+                     "fields": ("user_id", "server_id", "hidden", "custom_name"), "label": "сервер подписки"},
+    "subscription_stubs": {"keys": ("id",), "fields": ("id", "user_id", "name", "created_at"), "label": "заглушка"},
+    "settings": {"keys": ("key",), "fields": ("key", "value"), "label": "настройка"},
+    "app_state": {"keys": ("key",), "fields": ("key", "value"), "label": "режим панели"},
+    "subscription_activation": {"keys": ("user_id",),
+                                "fields": ("user_id", "token_nonce", "token_hash", "activated_at",
+                                           "drive_ready_at", "device_limit"), "label": "активация"},
+    "activation_devices": {"keys": ("user_id", "device_hash"),
+                           "fields": ("user_id", "device_hash", "subscription_token_hash", "encrypted_link",
+                                      "platform", "browser", "language", "registered_at"), "label": "устройство"},
+}
+_JOURNAL_FIELD_LABELS = {
+    "name": "название", "slug": "адрес", "enabled": "включена", "expires_at": "срок действия",
+    "note": "заметка", "drive_file_id": "файл Drive", "public_id": "публичный ID", "title_override": "заголовок профиля",
+    "traffic_limit_bytes": "лимит трафика", "hide_traffic_usage": "счётчик трафика",
+    "include_sas": "серверы SAS", "device_limit": "лимит устройств", "device_limit_status": "статус лимита",
+    "device_limit_error": "ошибка лимита", "happ_install_code": "код Happ", "limited_link": "ссылка Happ",
+    "status": "статус", "original_name": "имя источника", "source_key": "ключ источника",
+    "source": "источник", "custom_name": "имя", "hidden": "видимость", "sort_order": "порядок",
+    "provider_order": "порядок источника", "present_upstream": "наличие в источнике",
+    "first_seen_at": "первое обнаружение", "last_seen_at": "обновление источника",
+    "user_id": "подписка", "server_id": "сервер", "created_at": "создано", "value": "значение",
+    "token_nonce": "токен активации", "token_hash": "токен активации", "activated_at": "активация",
+    "drive_ready_at": "готовность Drive", "subscription_token_hash": "токен устройства",
+    "encrypted_link": "ссылка активации", "platform": "платформа", "browser": "браузер",
+    "language": "язык", "device_hash": "устройство", "key": "ключ",
+}
+_JOURNAL_VISIBLE_VALUE_FIELDS = {
+    "name", "enabled", "expires_at", "title_override", "traffic_limit_bytes", "hide_traffic_usage",
+    "include_sas", "device_limit", "status", "custom_name", "hidden", "sort_order", "profile_format",
+}
+_JOURNAL_SETTING_LABELS = {
+    "title": "название профиля", "update_interval": "интервал обновления", "timezone": "часовой пояс",
+    "profile_format": "формат профиля", "default_traffic_limit_bytes": "лимит трафика по умолчанию",
+    "hide_traffic_for_new_users": "счётчик трафика по умолчанию",
+    "include_sas_for_new_users": "SAS для новых подписок",
+    "device_limit_for_new_users": "лимит Happ по умолчанию",
+}
+
 
 LEGACY_DRIVE_FILE_ID = "160lsZ2nDrSXTzA09r9jeGHnd6QyFylw9"
 PANEL_UPSTREAM_DEFAULT_USER_AGENT = "Happ"
@@ -3190,6 +3249,288 @@ def _secure_headers(response: Response):
     response.headers["Cache-Control"] = "no-store"
 
 
+def _journal_json(value: Any) -> Any:
+    # asyncpg returns JSON/JSONB as text unless a custom codec is installed.
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return value
+    return json.loads(json.dumps(value, ensure_ascii=False,
+                                 default=lambda item: item.isoformat() if isinstance(item, datetime) else str(item)))
+
+
+def _journal_key(table: str, row: dict) -> str:
+    return json.dumps({column: row.get(column) for column in _JOURNAL_TABLES[table]["keys"]},
+                      ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+async def _journal_snapshot(conn) -> dict[str, dict[str, dict]]:
+    snapshot: dict[str, dict[str, dict]] = {}
+    for table, config in _JOURNAL_TABLES.items():
+        where = " WHERE t.key=ANY($1::text[])" if table == "app_state" else ""
+        query = f"SELECT to_jsonb(t) AS row FROM {table} t{where}"
+        rows = (await conn.fetch(query, ["mcp_enabled", "maintenance_mode"])
+                if table == "app_state" else await conn.fetch(query))
+        table_rows = {}
+        for item in rows:
+            raw = _journal_json(item["row"])
+            row = {field: raw.get(field) for field in config["fields"]}
+            table_rows[_journal_key(table, row)] = row
+        snapshot[table] = table_rows
+    return snapshot
+
+
+def _journal_diff(before: dict, after: dict) -> list[dict]:
+    changes = []
+    for table, config in _JOURNAL_TABLES.items():
+        old_rows = before.get(table, {})
+        new_rows = after.get(table, {})
+        for key in sorted(old_rows.keys() | new_rows.keys()):
+            old = old_rows.get(key)
+            new = new_rows.get(key)
+            if old is None or new is None:
+                fields = list(config["fields"])
+            else:
+                fields = [field for field in config["fields"] if old.get(field) != new.get(field)]
+            if not fields:
+                continue
+            key_values = (old or new)
+            changes.append({
+                "table": table,
+                "key": {column: key_values.get(column) for column in config["keys"]},
+                "fields": fields,
+                "before": None if old is None else {field: old.get(field) for field in fields},
+                "after": None if new is None else {field: new.get(field) for field in fields},
+                "before_full": old,
+                "after_full": new,
+            })
+            if (table == "users" and old is not None and new is not None
+                    and old.get("status") != "pending_delete" and new.get("status") == "pending_delete"):
+                user_id = old.get("id")
+                related = []
+                for child_table in ("user_servers", "subscription_stubs", "subscription_activation", "activation_devices"):
+                    for child in before.get(child_table, {}).values():
+                        if child.get("user_id") == user_id:
+                            child_config = _JOURNAL_TABLES[child_table]
+                            related.append({"table": child_table,
+                                            "key": {column: child.get(column) for column in child_config["keys"]},
+                                            "row": child})
+                changes[-1]["related_before"] = related
+    return changes
+
+
+def _journal_public_fields(changes: list[dict]) -> list[str]:
+    labels = []
+    for change in changes:
+        for field in change["fields"]:
+            if change["table"] in {"settings", "app_state"} and field == "key":
+                continue
+            if change["table"] == "settings" and field == "value":
+                label = _JOURNAL_SETTING_LABELS.get(str(change["key"].get("key")), "настройка")
+            elif change["table"] == "app_state" and field == "value":
+                label = "режим технических работ" if change["key"].get("key") == "maintenance_mode" else "доступ к MCP"
+            else:
+                label = _JOURNAL_FIELD_LABELS.get(field, field.replace("_", " "))
+            if label not in labels:
+                labels.append(label)
+    return labels[:12]
+
+
+def _journal_display_value(value: Any) -> str:
+    if value is None:
+        return "не задано"
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    if isinstance(value, (dict, list)):
+        return "изменено"
+    text = str(value).strip()
+    return (text[:90] + "…") if len(text) > 90 else (text or "пусто")
+
+
+def _journal_public_details(changes: list[dict]) -> list[dict]:
+    details = []
+    for change in changes:
+        for field in change["fields"]:
+            if change["table"] == "settings" and field == "value":
+                setting_key = str(change["key"].get("key"))
+                if setting_key not in _JOURNAL_SETTING_LABELS:
+                    continue
+                old = change.get("before") or {}
+                new = change.get("after") or {}
+                details.append({"field": _JOURNAL_SETTING_LABELS[setting_key],
+                                "before": "не задано" if change.get("before") is None else _journal_display_value(old.get("value")),
+                                "after": "не задано" if change.get("after") is None else _journal_display_value(new.get("value"))})
+                if len(details) >= 8:
+                    return details
+                continue
+            if change["table"] == "app_state" and field == "value":
+                old = change.get("before") or {}
+                new = change.get("after") or {}
+                if change["key"].get("key") == "mcp_enabled":
+                    details.append({"field": "доступ к MCP",
+                                    "before": _journal_display_value(old.get("value")),
+                                    "after": _journal_display_value(new.get("value"))})
+                    if len(details) >= 8:
+                        return details
+                elif change["key"].get("key") == "maintenance_mode":
+                    def maintenance_label(value):
+                        if not isinstance(value, dict):
+                            return "выключены"
+                        return "включены" if value.get("enabled") is True else "выключены"
+                    details.append({"field": "технические работы",
+                                    "before": maintenance_label(old.get("value")),
+                                    "after": maintenance_label(new.get("value"))})
+                    if len(details) >= 8:
+                        return details
+                continue
+            if field not in _JOURNAL_VISIBLE_VALUE_FIELDS:
+                continue
+            old = change.get("before") or {}
+            new = change.get("after") or {}
+            details.append({
+                "field": _JOURNAL_FIELD_LABELS.get(field, field.replace("_", " ")),
+                "before": "запись отсутствовала" if change.get("before") is None else _journal_display_value(old.get(field)),
+                "after": "запись удалена" if change.get("after") is None else _journal_display_value(new.get(field)),
+            })
+            if len(details) >= 8:
+                return details
+    return details
+
+
+def _journal_target(changes: list[dict]) -> str:
+    targets = []
+    for change in changes:
+        table = change["table"]
+        key = change["key"]
+        if table == "users":
+            target = f"Подписка #{key.get('id')}"
+        elif table == "servers":
+            target = f"Сервер {str(key.get('id', ''))[:48]}"
+        elif table == "user_servers":
+            target = f"Подписка #{key.get('user_id')} · сервер"
+        elif table == "subscription_stubs":
+            target = f"Заглушка #{key.get('id')}"
+        elif table == "subscription_activation" or table == "activation_devices":
+            target = f"Активация подписки #{key.get('user_id')}"
+        elif table == "settings":
+            target = "Настройки панели"
+        elif table == "app_state":
+            target = "Технические работы" if key.get("key") == "maintenance_mode" else "Доступ к MCP"
+        else:
+            target = _JOURNAL_TABLES[table]["label"].capitalize()
+        if target not in targets:
+            targets.append(target)
+    return ", ".join(targets[:3]) + (f" и ещё {len(targets) - 3}" if len(targets) > 3 else "")
+
+
+def _journal_drive_sync_required(changes: list[dict]) -> bool:
+    return any(change["table"] != "app_state" or change["key"].get("key") == "maintenance_mode"
+               for change in changes)
+
+
+def _journal_external_happ_change(changes: list[dict]) -> bool:
+    for change in changes:
+        if change["table"] != "users" or "device_limit" not in change["fields"]:
+            continue
+        old = change["before"] or {}
+        new = change["after"] or {}
+        if old.get("device_limit") != new.get("device_limit") and (old.get("device_limit") is not None or new.get("device_limit") is not None):
+            return True
+    return False
+
+
+async def _journal_store_changes(conn, changes: list[dict], *, action: str, source: str,
+                                 undoable: bool = True, undo_reason: str | None = None,
+                                 drive_sync_required: bool | None = None) -> int | None:
+    if not changes:
+        return None
+    if _journal_external_happ_change(changes):
+        undoable = False
+        undo_reason = "Изменение лимита устройств связано с внешним сервисом Happ и не может быть безопасно отменено автоматически."
+    fields = _journal_public_fields(changes)
+    target = _journal_target(changes)
+    sync_needed = _journal_drive_sync_required(changes) if drive_sync_required is None else drive_sync_required
+    event_id = await conn.fetchval("""INSERT INTO admin_events(source,action,target,changed_fields,changes,
+        undoable,undo_reason,drive_sync_required) VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8) RETURNING id""",
+        "mcp" if source == "mcp" else "panel", action[:160], target[:400],
+        json.dumps(fields, ensure_ascii=False), json.dumps(changes, ensure_ascii=False),
+        undoable, undo_reason, sync_needed)
+    await conn.execute("DELETE FROM admin_events WHERE id NOT IN (SELECT id FROM admin_events ORDER BY id DESC LIMIT 10)")
+    return int(event_id)
+
+
+def _journal_action_for_request(request: Request) -> str:
+    if _journal_action.get():
+        return _journal_action.get()
+    path = request.url.path.removeprefix("/api/admin")
+    if path == "/users":
+        return "Создание подписки" if request.method == "POST" else "Изменение подписок"
+    match = re.fullmatch(r"/users/(\d+)(?:/(.*))?", path)
+    if match:
+        user_id, tail = match.group(1), match.group(2) or ""
+        names = {"activation/limit": "Изменение лимита активации", "activation/reset": "Сброс активации",
+                 "device-limit": "Изменение лимита Happ", "servers/batch": "Изменение серверов подписки"}
+        label = names.get(tail, "Удаление подписки" if request.method == "DELETE" and not tail else "Изменение подписки")
+        return f"{label} #{user_id}"
+    if path == "/servers/refresh":
+        return "Обновление каталога серверов"
+    if path == "/servers/bulk":
+        return "Массовое изменение видимости серверов"
+    if path.startswith("/servers/"):
+        return "Изменение серверов"
+    if path == "/cache/refresh":
+        return "Перестроение каталога серверов"
+    if path == "/maintenance":
+        return "Изменение режима технических работ"
+    if path == "/mcp/toggle":
+        return "Переключение MCP"
+    if path == "/settings":
+        return "Изменение настроек"
+    return "Изменение панели"
+
+
+class AdminEventJournalMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if (_test_environment.get() or not path.startswith("/api/admin/")
+                or path.startswith(("/api/admin/auth/", "/api/admin/events", "/api/admin/drive/sync"))
+                or path.endswith("/retry")
+                or request.method not in {"POST", "PUT", "PATCH", "DELETE"}):
+            return await call_next(request)
+        pool = await state.db()
+        try:
+            async with pool.acquire() as conn:
+                before = await _journal_snapshot(conn)
+        except Exception as exc:
+            log.error("Admin event journal snapshot failed before request (%s)", type(exc).__name__)
+            response = JSONResponse(status_code=503,
+                content={"detail": "Не удалось подготовить журнал событий; изменение не выполнено"})
+            _secure_headers(response)
+            return response
+        response = await call_next(request)
+        if response.status_code < 400:
+            try:
+                async with pool.acquire() as conn:
+                    after = await _journal_snapshot(conn)
+                    changes = _journal_diff(before, after)
+                    external = path.endswith("/device-limit")
+                    provider_refresh = path in {"/api/admin/servers/refresh", "/api/admin/cache/refresh"}
+                    async with conn.transaction():
+                        await _journal_store_changes(
+                            conn, changes, action=_journal_action_for_request(request), source=_journal_actor.get(),
+                            undoable=not (external or provider_refresh),
+                            undo_reason=("Операция изменяет внешний лимит Happ и не отменяется автоматически." if external
+                                         else "Каталог отражает текущее состояние внешних источников; восстановление старого снимка может сделать его неверным."
+                                         if provider_refresh else None),
+                        )
+            except Exception as exc:
+                log.error("Admin event journal write failed after request (%s)", type(exc).__name__)
+                # The business operation succeeded. Keep the response usable;
+                # the durable log failure is visible in server logs.
+        return response
+
+
 class PanelSecurityMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         token = _test_environment.set(request.url.path == "/test" or request.url.path.startswith("/test/"))
@@ -4815,6 +5156,203 @@ async def settings_put(data: SettingsBody, request: Request):
     return {"settings": values, "drive_sync": drive_sync}
 
 
+def _journal_conflicts(current: dict, changes: list[dict]) -> list[str]:
+    conflicts = []
+    for change in changes:
+        table = change["table"]
+        current_row = current.get(table, {}).get(_journal_key(table, change["key"]))
+        expected = change.get("after")
+        if expected is None:
+            if current_row is not None:
+                conflicts.append(_JOURNAL_TABLES[table]["label"])
+            continue
+        if current_row is None:
+            if table == "users" and (change.get("before") is None or _journal_is_soft_delete(change)):
+                # A created subscription may already have been deleted, which
+                # means its undo target is already reached. A soft deletion may
+                # have completed in Drive and cascaded locally; its full row
+                # snapshot lets the journal restore it safely.
+                continue
+            conflicts.append(_JOURNAL_TABLES[table]["label"])
+            continue
+        if any(current_row.get(field) != expected.get(field) for field in change["fields"]):
+            conflicts.append(_JOURNAL_TABLES[table]["label"])
+    return list(dict.fromkeys(conflicts))
+
+
+def _journal_is_soft_delete(change: dict) -> bool:
+    before = change.get("before_full") or {}
+    after = change.get("after_full") or {}
+    return before.get("status") != "pending_delete" and after.get("status") == "pending_delete"
+
+
+def _journal_changes_touch_user(changes: list[dict], user_id: int) -> bool:
+    for change in changes:
+        table = change.get("table")
+        key = change.get("key") or {}
+        if table == "users" and key.get("id") == user_id:
+            return True
+        if table in {"user_servers", "subscription_activation", "activation_devices"} and key.get("user_id") == user_id:
+            return True
+        if table == "subscription_stubs":
+            for name in ("before", "after", "before_full", "after_full"):
+                row = change.get(name) or {}
+                if row.get("user_id") == user_id:
+                    return True
+    return False
+
+
+async def _journal_has_later_user_change(conn, event_id: int, user_id: int) -> bool:
+    rows = await conn.fetch("SELECT changes FROM admin_events WHERE id>$1 AND undone_at IS NULL", event_id)
+    return any(_journal_changes_touch_user(_journal_json(row["changes"] or []), user_id) for row in rows)
+
+
+async def _journal_restore_row(conn, change: dict):
+    table = change["table"]
+    config = _JOURNAL_TABLES[table]
+    key_columns = config["keys"]
+    if change["before"] is None:
+        conditions = " AND ".join(f"t.{column}=k.{column}" for column in key_columns)
+        await conn.execute(
+            f"DELETE FROM {table} AS t USING jsonb_populate_record(NULL::{table},$1::jsonb) AS k WHERE {conditions}",
+            json.dumps(change["key"], ensure_ascii=False),
+        )
+        return
+    old_values = {**change["key"], **change["before"]}
+    fields = [field for field in config["fields"] if field in old_values]
+    columns = ",".join(fields)
+    selected = ",".join(f"r.{field}" for field in fields)
+    conflict = ",".join(key_columns)
+    updates = [field for field in fields if field not in key_columns]
+    update_sql = (" DO UPDATE SET " + ",".join(f"{field}=EXCLUDED.{field}" for field in updates)
+                  if updates else " DO NOTHING")
+    await conn.execute(
+        f"INSERT INTO {table} ({columns}) SELECT {selected} "
+        f"FROM jsonb_populate_record(NULL::{table},$1::jsonb) AS r "
+        f"ON CONFLICT ({conflict}){update_sql}",
+        json.dumps(old_values, ensure_ascii=False),
+    )
+
+
+def _event_public(event) -> dict:
+    changed_fields = _journal_json(event["changed_fields"] or [])
+    return {
+        "id": int(event["id"]),
+        "created_at": event["created_at"].isoformat() if event["created_at"] else None,
+        "source": event["source"],
+        "source_label": "MCP" if event["source"] == "mcp" else "Панель",
+        "action": event["action"],
+        "target": event["target"],
+        "changed_fields": changed_fields,
+        "details": _journal_public_details(_journal_json(event["changes"] or [])),
+        "undoable": bool(event["undoable"]),
+        "undo_reason": event["undo_reason"],
+        "undone": event["undone_at"] is not None,
+        "undone_at": event["undone_at"].isoformat() if event["undone_at"] else None,
+    }
+
+
+@router.get("/api/admin/events")
+async def admin_events_get(request: Request):
+    _auth(request)
+    if _test_environment.get():
+        raise HTTPException(404, "Журнал доступен только в основной панели")
+    pool = await state.db()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM admin_events ORDER BY id DESC LIMIT 10")
+    return {"events": [_event_public(row) for row in rows]}
+
+
+@router.post("/api/admin/events/{event_id}/undo")
+async def admin_event_undo(event_id: int, request: Request):
+    _auth(request, csrf=True)
+    if _test_environment.get():
+        raise HTTPException(404, "Журнал доступен только в основной панели")
+    if event_id < 1:
+        raise HTTPException(422, "Некорректный ID события")
+    pool = await state.db()
+    actor = _journal_actor.get()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            event = await conn.fetchrow("SELECT * FROM admin_events WHERE id=$1 FOR UPDATE", event_id)
+            if not event:
+                raise HTTPException(404, "Событие отсутствует в последних 10 записях")
+            if event["undone_at"] is not None:
+                raise HTTPException(409, "Это событие уже отменено")
+            if not event["undoable"]:
+                raise HTTPException(409, event["undo_reason"] or "Это событие нельзя отменить автоматически")
+            changes = _journal_json(event["changes"] or [])
+            current = await _journal_snapshot(conn)
+            conflicts = _journal_conflicts(current, changes)
+            if conflicts:
+                raise HTTPException(409,
+                    "Откат не выполнен: затронутые данные менялись позже. Сначала отмени более новые изменения.")
+            for change in changes:
+                if (change["table"] == "users" and change.get("after") is not None
+                        and _journal_key("users", change["key"]) not in current["users"]
+                        and await _journal_has_later_user_change(conn, event_id, int(change["key"]["id"]))):
+                    raise HTTPException(409,
+                        "Откат не выполнен: у подписки есть более новое событие. Сначала отмени его.")
+            missing_users = [change for change in changes
+                             if change["table"] == "users" and change.get("after") is not None
+                             and _journal_key("users", change["key"]) not in current["users"]
+                             and _journal_is_soft_delete(change)]
+            for change in missing_users:
+                user = change["before_full"]
+                user_id = int(change["key"]["id"])
+                for unique_field in ("slug", "public_id", "drive_file_id"):
+                    value = user.get(unique_field)
+                    if value is not None and await conn.fetchval(
+                            f"SELECT EXISTS(SELECT 1 FROM users WHERE {unique_field}=$1 AND id<>$2)", value, user_id):
+                        raise HTTPException(409,
+                            "Откат не выполнен: идентификатор подписки уже используется другой записью.")
+            # Restore existing/deleted parent rows first, then remove rows that
+            # were created by the original event in reverse foreign-key order.
+            table_order = list(_JOURNAL_TABLES)
+            restore = [change for change in changes if change["before"] is not None]
+            remove = [change for change in changes if change["before"] is None]
+            restore.sort(key=lambda item: table_order.index(item["table"]))
+            remove.sort(key=lambda item: table_order.index(item["table"]), reverse=True)
+            before_undo = current
+            for change in restore + remove:
+                if change["table"] == "users" and change in missing_users:
+                    full_user = change["before_full"]
+                    await _journal_restore_row(conn, {
+                        "table": "users", "key": change["key"],
+                        "fields": list(_JOURNAL_TABLES["users"]["fields"]), "before": full_user,
+                    })
+                    related = change.get("related_before", [])
+                    related.sort(key=lambda item: table_order.index(item["table"]))
+                    for child in related:
+                        await _journal_restore_row(conn, {
+                            "table": child["table"], "key": child["key"],
+                            "fields": list(_JOURNAL_TABLES[child["table"]]["fields"]),
+                            "before": child["row"],
+                        })
+                    continue
+                if (change["table"] == "users" and change["before"] is None
+                        and (change.get("after") or {}).get("drive_file_id")):
+                    # A live Drive file must be revoked through the ordinary
+                    # pending-delete manifest. Hard-deleting this row here
+                    # would leave an orphaned subscription file in Drive.
+                    user_id = int(change["key"]["id"])
+                    await conn.execute("""UPDATE users SET status='pending_delete',enabled=FALSE,updated_at=now()
+                        WHERE id=$1""", user_id)
+                    continue
+                await _journal_restore_row(conn, change)
+            restored = await _journal_snapshot(conn)
+            inverse = _journal_diff(before_undo, restored)
+            undo_id = await _journal_store_changes(
+                conn, inverse, action=f"Откат события #{event_id}: {event['action']}", source=actor,
+                drive_sync_required=bool(event["drive_sync_required"]),
+            )
+            await conn.execute("UPDATE admin_events SET undone_at=now(),undone_by=$2,undo_event_id=$3 WHERE id=$1",
+                               event_id, actor, undo_id)
+    drive_sync = (await state.request_drive_sync() if event["drive_sync_required"] else
+                  {"ok": True, "skipped": True, "message": "Синхронизация Drive не требовалась."})
+    return {"ok": True, "undone_event_id": event_id, "undo_event_id": undo_id, "drive_sync": drive_sync}
+
+
 def _check_sync(request: Request):
     configured = os.getenv("SYNC_KEY", "")
     supplied = request.headers.get("x-sync-key", "")
@@ -5545,6 +6083,7 @@ async def test_geo_file(user_id: int, signature: str, filename: str, request: Re
 
 
 def install(app: FastAPI):
+    app.add_middleware(AdminEventJournalMiddleware)
     app.add_middleware(PanelSecurityMiddleware)
     app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")), name="panel-static")
     app.include_router(router)

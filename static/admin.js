@@ -1306,7 +1306,45 @@
         <label class="switch-row"><input name="include_sas_for_new_users" type="checkbox" ${settings.include_sas_for_new_users !== false ? 'checked' : ''}><span class="switch"></span><span><b>Добавлять SAS в новые подписки по умолчанию</b><small>При создании каждой подписки это значение можно поменять отдельно. На уже существующие профили настройка не влияет.</small></span></label>
       </div>
       <div class="form-actions"><button class="button button-primary" type="submit">Сохранить настройки</button></div>
-    </form>`;
+    </form>${!testMode ? `<section class="form-section event-journal-section"><div class="event-journal-heading"><div><p class="eyebrow">ПОСЛЕДНИЕ ДЕЙСТВИЯ</p><h2>Журнал событий</h2><p class="event-journal-copy">Последние 10 изменений из панели и MCP. Откат доступен, пока затронутые поля не менялись позже.</p></div><button id="refreshEventJournal" class="button button-secondary" type="button">${svg('refresh')}<span>Обновить</span></button></div><div id="eventJournalList" class="event-journal-list" aria-live="polite"><p class="event-journal-empty">Загружаю журнал…</p></div></section>` : ''}`;
+    const journalList = $('#eventJournalList');
+    async function refreshJournal() {
+      if (!journalList) return;
+      journalList.innerHTML = '<p class="event-journal-empty">Загружаю журнал…</p>';
+      try {
+        const result = await api('/api/admin/events');
+        const events = result.events || [];
+        journalList.innerHTML = events.length ? events.map(item => {
+          const when = item.created_at ? new Date(item.created_at).toLocaleString('ru-RU') : '';
+          const fields = (item.changed_fields || []).slice(0, 7).map(field => `<span>${esc(field)}</span>`).join('');
+          const details = (item.details || []).map(detail => `<div class="event-journal-value"><span>${esc(detail.field)}</span><b>${esc(detail.before)} <i>→</i> ${esc(detail.after)}</b></div>`).join('');
+          const state = item.undone ? '<span class="event-journal-state is-undone">Отменено</span>'
+            : item.undoable ? '<span class="event-journal-state">Можно отменить</span>'
+              : `<span class="event-journal-state is-locked" title="${esc(item.undo_reason || '')}">Без отката</span>`;
+          return `<article class="event-journal-item"><div class="event-journal-meta"><span>${esc(item.source_label || item.source)}</span><time>${esc(when)}</time></div><div class="event-journal-title"><strong>${esc(item.action)}</strong><span>${esc(item.target)}</span></div>${details ? `<div class="event-journal-values">${details}</div>` : `<div class="event-journal-fields">${fields || '<span>Изменение данных</span>'}</div>`}<div class="event-journal-footer">${state}${item.undoable && !item.undone ? `<button class="button button-secondary event-journal-undo" type="button" data-event-undo="${Number(item.id)}">${svg('refresh')}<span>Откатить</span></button>` : ''}</div></article>`;
+        }).join('') : '<p class="event-journal-empty">Изменений пока нет.</p>';
+      } catch (failure) {
+        journalList.innerHTML = `<p class="event-journal-empty is-error">Не удалось загрузить журнал: ${esc(failure.message)}</p>`;
+      }
+    }
+    await refreshJournal();
+    $('#refreshEventJournal')?.addEventListener('click', refreshJournal);
+    journalList?.addEventListener('click', async event => {
+      const button = event.target.closest('[data-event-undo]');
+      if (!button || button.disabled) return;
+      const eventId = Number(button.dataset.eventUndo);
+      if (!Number.isInteger(eventId) || !window.confirm(`Отменить событие №${eventId}? Если более поздние изменения затронули те же поля, откат будет отклонён.`)) return;
+      button.disabled = true;
+      button.innerHTML = '<span class="spinner"></span><span>Откатываю…</span>';
+      try {
+        const result = await api(`/api/admin/events/${eventId}/undo`, { method: 'POST', body: {} });
+        toast(resultText(result, 'Изменение отменено'));
+        await refreshJournal();
+      } catch (failure) {
+        toast(failure.message);
+        await refreshJournal();
+      }
+    });
     const configureMaintenance = $('#configureMaintenance');
     if (configureMaintenance) configureMaintenance.addEventListener('click', () => {
       const selected = new Set((maintenance.exempt_user_ids || []).map(Number));

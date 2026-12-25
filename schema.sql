@@ -108,6 +108,26 @@ CREATE TABLE IF NOT EXISTS app_state (
     value JSONB NOT NULL
 );
 
+-- A small reversible journal for primary panel and MCP administration.
+-- The JSON payload contains only the managed fields that changed; secrets are
+-- kept in the database payload and never returned by the journal API.
+CREATE TABLE IF NOT EXISTS admin_events (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    source TEXT NOT NULL CHECK (source IN ('panel', 'mcp')),
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+    changes JSONB NOT NULL,
+    undoable BOOLEAN NOT NULL DEFAULT TRUE,
+    undo_reason TEXT,
+    drive_sync_required BOOLEAN NOT NULL DEFAULT FALSE,
+    undone_at TIMESTAMPTZ,
+    undone_by TEXT,
+    undo_event_id BIGINT REFERENCES admin_events(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS admin_events_created_idx ON admin_events(id DESC);
+
 -- Main environment's Render-based browser activation slots. The test
 -- environment keeps its own copy of these tables in the isolated schema.
 CREATE TABLE IF NOT EXISTS subscription_activation (
